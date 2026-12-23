@@ -265,7 +265,7 @@ function StoryBlock({
           )}
         </div>
 
-        <div className="flex items-center gap-4 shrink-0">
+        <div className="flex items-center gap-5 shrink-0">
           <button
             type="button"
             onClick={() => onLike(story)}
@@ -274,11 +274,15 @@ function StoryBlock({
             title={copy.like}
             className={
               vote === 'like'
-                ? 'flex items-center gap-1.5 font-medium text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400'
-                : 'flex items-center gap-1.5 text-neutral-500 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400'
+                ? 'flex items-center gap-1.5 py-1 font-semibold text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400'
+                : 'flex items-center gap-1.5 py-1 text-neutral-500 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400'
             }
           >
-            <ThumbsUp size={15} strokeWidth={vote === 'like' ? 2.25 : 1.75} />
+            <ThumbsUp
+              size={16}
+              strokeWidth={vote === 'like' ? 2 : 1.75}
+              fill={vote === 'like' ? 'currentColor' : 'none'}
+            />
             <span className="hidden sm:inline">{copy.like}</span>
           </button>
 
@@ -290,11 +294,15 @@ function StoryBlock({
             title={copy.dislike}
             className={
               vote === 'dislike'
-                ? 'flex items-center gap-1.5 font-medium text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400'
-                : 'flex items-center gap-1.5 text-neutral-500 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400'
+                ? 'flex items-center gap-1.5 py-1 font-semibold text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-50 dark:focus-visible:outline-blue-400'
+                : 'flex items-center gap-1.5 py-1 text-neutral-500 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400'
             }
           >
-            <ThumbsDown size={15} strokeWidth={vote === 'dislike' ? 2.25 : 1.75} />
+            <ThumbsDown
+              size={16}
+              strokeWidth={vote === 'dislike' ? 2 : 1.75}
+              fill={vote === 'dislike' ? 'currentColor' : 'none'}
+            />
             <span className="hidden sm:inline">{copy.dislike}</span>
           </button>
 
@@ -306,13 +314,13 @@ function StoryBlock({
             title={isSaved ? copy.saved : copy.save}
             className={
               isSaved
-                ? 'flex items-center gap-1.5 font-medium text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400'
-                : 'flex items-center gap-1.5 text-neutral-500 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400'
+                ? 'flex items-center gap-1.5 py-1 font-semibold text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400'
+                : 'flex items-center gap-1.5 py-1 text-neutral-500 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400'
             }
           >
             <Bookmark
-              size={15}
-              strokeWidth={isSaved ? 2.25 : 1.75}
+              size={16}
+              strokeWidth={isSaved ? 2 : 1.75}
               fill={isSaved ? 'currentColor' : 'none'}
             />
             <span className="hidden sm:inline">{isSaved ? copy.saved : copy.save}</span>
@@ -348,6 +356,7 @@ function NewsroomApp() {
   const [votes, setVotes] = useState<VotesMap>(() => loadVotes());
   const [savedStories, setSavedStories] = useState<StorySnapshot[]>(() => loadSavedStories());
   const [signals, setSignals] = useState<Record<string, SignalRecord>>(() => loadSignals());
+  const [orderedIds, setOrderedIds] = useState<string[]>([]);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
@@ -355,6 +364,17 @@ function NewsroomApp() {
   const pollTimerRef = useRef<number | null>(null);
   const attemptedTranslateRef = useRef<Set<string>>(new Set());
   const inFlightTranslateRef = useRef(false);
+  const globalSignalsRef = useRef<CategorySignals>(EMPTY_SIGNALS);
+  const votesRef = useRef<VotesMap>(votes);
+  const savedStoriesRef = useRef<StorySnapshot[]>(savedStories);
+  const signalsRef = useRef<Record<string, SignalRecord>>(signals);
+  const storiesFingerprintRef = useRef<string>('');
+  const listenQueueRef = useRef<Story[]>([]);
+
+  globalSignalsRef.current = globalSignals;
+  votesRef.current = votes;
+  savedStoriesRef.current = savedStories;
+  signalsRef.current = signals;
 
   const copy = LABELS[lang];
   const savedIds = useMemo(() => new Set(savedStories.map((s) => s.id)), [savedStories]);
@@ -406,72 +426,139 @@ function NewsroomApp() {
     });
   };
 
-  const handleLike = (story: Story) => {
-    setVotes((prev) => {
-      const current = prev[story.id];
-      const next = { ...prev };
-      if (current === 'like') {
-        delete next[story.id];
-        recordSignal(story, null);
-        sendSignalToFirestore(story.category, 'unlike');
-      } else {
-        if (current === 'dislike') {
-          sendSignalToFirestore(story.category, 'undislike');
+  const rerankTailAfterStory = (
+    clickedStoryId: string,
+    nextVotes: VotesMap,
+    nextSaved: StorySnapshot[],
+    nextSignals: Record<string, SignalRecord>,
+  ) => {
+    if (tab === 'Saved') return;
+    const isSearching = query.trim().length > 0;
+    const nextProfile = buildPreferenceProfile(nextVotes, nextSaved, nextSignals, storiesById);
+
+    setOrderedIds((prevIds) => {
+      const idx = prevIds.indexOf(clickedStoryId);
+      if (idx === -1) return prevIds;
+      // Keep the clicked story and the next 5 stories completely frozen so nothing jumps or disappears.
+      const freezeEnd = Math.min(prevIds.length, idx + 1 + 5);
+      const head = prevIds.slice(0, freezeEnd);
+      const tail = prevIds.slice(freezeEnd);
+      if (tail.length <= 1) return prevIds;
+
+      const tailScored = tail
+        .map((id) => {
+          const s = storiesById.get(id);
+          if (!s) return null;
+          return {
+            id,
+            score: scoreStory(s, nextProfile, globalSignalsRef.current),
+          };
+        })
+        .filter((entry): entry is { id: string; score: number } => entry !== null);
+
+      let eligible = tailScored;
+      if (!isSearching && nextProfile.hasSignals) {
+        const filteredTail = tailScored.filter(
+          (entry) => nextVotes[entry.id] !== 'dislike' && entry.score > -4.5,
+        );
+        if (filteredTail.length >= 10) {
+          eligible = filteredTail;
         }
-        next[story.id] = 'like';
-        recordSignal(story, 1);
-        sendSignalToFirestore(story.category, 'like');
       }
-      saveVotes(next);
-      return next;
+
+      eligible.sort((a, b) => b.score - a.score);
+      return [...head, ...eligible.map((entry) => entry.id)];
     });
+  };
+
+  const handleLike = (story: Story) => {
+    const current = votesRef.current[story.id];
+    const nextVotes = { ...votesRef.current };
+    const nextSignals = { ...signalsRef.current };
+
+    if (current === 'like') {
+      delete nextVotes[story.id];
+      delete nextSignals[story.id];
+      sendSignalToFirestore(story.category, 'unlike');
+    } else {
+      if (current === 'dislike') {
+        sendSignalToFirestore(story.category, 'undislike');
+      }
+      nextVotes[story.id] = 'like';
+      nextSignals[story.id] = {
+        id: story.id,
+        category: story.category,
+        source: story.source,
+        headline: story.headline,
+        summaryEn: story.summaryEn,
+        weight: 1,
+      };
+      sendSignalToFirestore(story.category, 'like');
+    }
+
+    setVotes(nextVotes);
+    saveVotes(nextVotes);
+    setSignals(nextSignals);
+    saveSignals(nextSignals);
+    rerankTailAfterStory(story.id, nextVotes, savedStoriesRef.current, nextSignals);
   };
 
   const handleDislike = (story: Story) => {
-    setVotes((prev) => {
-      const current = prev[story.id];
-      const next = { ...prev };
-      if (current === 'dislike') {
-        delete next[story.id];
-        recordSignal(story, null);
-        sendSignalToFirestore(story.category, 'undislike');
-      } else {
-        if (current === 'like') {
-          sendSignalToFirestore(story.category, 'unlike');
-        }
-        next[story.id] = 'dislike';
-        recordSignal(story, -1);
-        sendSignalToFirestore(story.category, 'dislike');
+    const current = votesRef.current[story.id];
+    const nextVotes = { ...votesRef.current };
+    const nextSignals = { ...signalsRef.current };
+
+    if (current === 'dislike') {
+      delete nextVotes[story.id];
+      delete nextSignals[story.id];
+      sendSignalToFirestore(story.category, 'undislike');
+    } else {
+      if (current === 'like') {
+        sendSignalToFirestore(story.category, 'unlike');
       }
-      saveVotes(next);
-      return next;
-    });
+      nextVotes[story.id] = 'dislike';
+      nextSignals[story.id] = {
+        id: story.id,
+        category: story.category,
+        source: story.source,
+        headline: story.headline,
+        summaryEn: story.summaryEn,
+        weight: -1,
+      };
+      sendSignalToFirestore(story.category, 'dislike');
+    }
+
+    setVotes(nextVotes);
+    saveVotes(nextVotes);
+    setSignals(nextSignals);
+    saveSignals(nextSignals);
+    rerankTailAfterStory(story.id, nextVotes, savedStoriesRef.current, nextSignals);
   };
 
   const handleToggleSave = (story: Story) => {
-    setSavedStories((prev) => {
-      const exists = prev.some((s) => s.id === story.id);
-      const next = exists
-        ? prev.filter((s) => s.id !== story.id)
-        : [
-            {
-              id: story.id,
-              headline: story.headline,
-              headlineHi: story.headlineHi,
-              summaryEn: story.summaryEn,
-              summaryHi: story.summaryHi,
-              source: story.source,
-              url: story.url,
-              publishedAt: story.publishedAt,
-              category: story.category,
-              savedAt: Date.now(),
-            },
-            ...prev,
-          ];
-      saveSavedStories(next);
-      sendSignalToFirestore(story.category, exists ? 'unsave' : 'save');
-      return next;
-    });
+    const exists = savedStoriesRef.current.some((s) => s.id === story.id);
+    const nextSaved = exists
+      ? savedStoriesRef.current.filter((s) => s.id !== story.id)
+      : [
+          {
+            id: story.id,
+            headline: story.headline,
+            headlineHi: story.headlineHi,
+            summaryEn: story.summaryEn,
+            summaryHi: story.summaryHi,
+            source: story.source,
+            url: story.url,
+            publishedAt: story.publishedAt,
+            category: story.category,
+            savedAt: Date.now(),
+          },
+          ...savedStoriesRef.current,
+        ];
+
+    setSavedStories(nextSaved);
+    saveSavedStories(nextSaved);
+    sendSignalToFirestore(story.category, exists ? 'unsave' : 'save');
+    rerankTailAfterStory(story.id, votesRef.current, nextSaved, signalsRef.current);
   };
 
   const toggleSearch = () => {
@@ -582,20 +669,40 @@ function NewsroomApp() {
 
   const storiesById = useMemo(() => new Map(stories.map((s) => [s.id, s])), [stories]);
 
-  const profile = useMemo(
-    () => buildPreferenceProfile(votes, savedStories, signals, storiesById),
-    [votes, savedStories, signals, storiesById],
-  );
+  const savedById = useMemo(() => {
+    const map = new Map<string, Story>();
+    for (const snap of savedStories) {
+      map.set(snap.id, {
+        id: snap.id,
+        headline: snap.headline,
+        headlineHi: snap.headlineHi,
+        summaryEn: snap.summaryEn,
+        summaryHi: snap.summaryHi,
+        source: snap.source,
+        url: snap.url,
+        publishedAt: snap.publishedAt,
+        category: snap.category,
+      });
+    }
+    return map;
+  }, [savedStories]);
 
-  const rankStories = (list: Story[], applyHideDisliked: boolean): Story[] => {
-    const base = applyHideDisliked ? list.filter((s) => votes[s.id] !== 'dislike') : list;
+  const rankListWithProfile = (
+    list: Story[],
+    applyHideDisliked: boolean,
+    activeVotes: VotesMap,
+    activeSaved: StorySnapshot[],
+    activeSignals: Record<string, SignalRecord>,
+  ): Story[] => {
+    const activeProfile = buildPreferenceProfile(activeVotes, activeSaved, activeSignals, storiesById);
+    const base = applyHideDisliked ? list.filter((s) => activeVotes[s.id] !== 'dislike') : list;
     const scored = base.map((story) => ({
       story,
-      score: scoreStory(story, profile, globalSignals),
+      score: scoreStory(story, activeProfile, globalSignalsRef.current),
     }));
 
     let eligible = scored;
-    if (profile.hasSignals && applyHideDisliked) {
+    if (activeProfile.hasSignals && applyHideDisliked) {
       const nonDislikedTypes = scored.filter((entry) => entry.score > -4.5);
       if (nonDislikedTypes.length >= 12) {
         eligible = nonDislikedTypes;
@@ -606,11 +713,13 @@ function NewsroomApp() {
     return eligible.map((entry) => entry.story);
   };
 
-  const filteredStories = useMemo(() => {
-    const normalizedQuery = query.trim().toLowerCase();
-
+  // Recompute full display order ONLY on initial load, tab change, search change, or new feed edition.
+  // Never re-sort already-visible stories in place when voting or saving!
+  const editionKey = `${tab}|${query.trim().toLowerCase()}|${stories.length}|${stories[0]?.id ?? ''}`;
+  useEffect(() => {
     if (tab === 'Saved') {
-      const savedAsStories: Story[] = savedStories.map((snap) => ({
+      const normalizedQuery = query.trim().toLowerCase();
+      const savedList = savedStoriesRef.current.map((snap) => ({
         id: snap.id,
         headline: snap.headline,
         headlineHi: snap.headlineHi,
@@ -621,19 +730,26 @@ function NewsroomApp() {
         publishedAt: snap.publishedAt,
         category: snap.category,
       }));
-      if (!normalizedQuery) return savedAsStories;
-      return savedAsStories.filter(
-        (story) =>
-          story.headline.toLowerCase().includes(normalizedQuery) ||
-          story.headlineHi.toLowerCase().includes(normalizedQuery) ||
-          story.summaryEn.toLowerCase().includes(normalizedQuery) ||
-          story.summaryHi.toLowerCase().includes(normalizedQuery) ||
-          story.source.toLowerCase().includes(normalizedQuery) ||
-          story.category.toLowerCase().includes(normalizedQuery) ||
-          LABELS.hi.categories[story.category].toLowerCase().includes(normalizedQuery),
-      );
+      const matched = normalizedQuery
+        ? savedList.filter(
+            (story) =>
+              story.headline.toLowerCase().includes(normalizedQuery) ||
+              story.headlineHi.toLowerCase().includes(normalizedQuery) ||
+              story.summaryEn.toLowerCase().includes(normalizedQuery) ||
+              story.summaryHi.toLowerCase().includes(normalizedQuery) ||
+              story.source.toLowerCase().includes(normalizedQuery) ||
+              story.category.toLowerCase().includes(normalizedQuery) ||
+              LABELS.hi.categories[story.category].toLowerCase().includes(normalizedQuery),
+          )
+        : savedList;
+      setOrderedIds(matched.map((s) => s.id));
+      storiesFingerprintRef.current = editionKey;
+      return;
     }
 
+    if (stories.length === 0) return;
+
+    const normalizedQuery = query.trim().toLowerCase();
     const baseFiltered = stories.filter((story) => {
       if (tab !== 'All' && story.category !== tab) return false;
       if (!normalizedQuery) return true;
@@ -648,14 +764,36 @@ function NewsroomApp() {
       );
     });
 
-    return rankStories(baseFiltered, !normalizedQuery);
+    const ranked = rankListWithProfile(
+      baseFiltered,
+      !normalizedQuery,
+      votesRef.current,
+      savedStoriesRef.current,
+      signalsRef.current,
+    );
+    setOrderedIds(ranked.map((s) => s.id));
+    storiesFingerprintRef.current = editionKey;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stories, savedStories, tab, query, votes, profile, globalSignals]);
+  }, [editionKey]);
+
+  const filteredStories = useMemo(() => {
+    if (tab === 'Saved') {
+      return orderedIds
+        .map((id) => savedById.get(id))
+        .filter((s): s is Story => Boolean(s));
+    }
+    return orderedIds
+      .map((id) => storiesById.get(id))
+      .filter((s): s is Story => Boolean(s));
+  }, [orderedIds, tab, storiesById, savedById]);
 
   const listenQueue = useMemo(() => {
-    if (!listenCategory) return [];
+    if (!listenCategory) {
+      listenQueueRef.current = [];
+      return [];
+    }
     if (listenCategory === 'Saved') {
-      return savedStories.map((snap) => ({
+      const list = savedStoriesRef.current.map((snap) => ({
         id: snap.id,
         headline: snap.headline,
         headlineHi: snap.headlineHi,
@@ -666,14 +804,24 @@ function NewsroomApp() {
         publishedAt: snap.publishedAt,
         category: snap.category,
       }));
+      listenQueueRef.current = list;
+      return list;
     }
     const base =
       listenCategory === 'All'
         ? stories
         : stories.filter((story) => story.category === listenCategory);
-    return rankStories(base, true);
+    const ranked = rankListWithProfile(
+      base,
+      true,
+      votesRef.current,
+      savedStoriesRef.current,
+      signalsRef.current,
+    );
+    listenQueueRef.current = ranked;
+    return ranked;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [listenCategory, stories, savedStories, votes, profile, globalSignals]);
+  }, [listenCategory, stories.length]);
 
   const visibleStories = useMemo(
     () => filteredStories.slice(0, visibleCount),
