@@ -1,0 +1,109 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny all access by default.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidStory(item) {
+      return item is map
+        && item.keys().hasAll([
+          'id',
+          'headline',
+          'headlineHi',
+          'summaryEn',
+          'summaryHi',
+          'source',
+          'url',
+          'publishedAt',
+          'category'
+        ])
+        && item.keys().hasOnly([
+          'id',
+          'headline',
+          'headlineHi',
+          'summaryEn',
+          'summaryHi',
+          'source',
+          'url',
+          'publishedAt',
+          'category'
+        ])
+        && isValidId(item.id)
+        && item.headline is string && item.headline.size() > 0 && item.headline.size() <= 400
+        && item.headlineHi is string && item.headlineHi.size() <= 600
+        && item.summaryEn is string && item.summaryEn.size() <= 800
+        && item.summaryHi is string && item.summaryHi.size() <= 1200
+        && item.source is string && item.source.size() > 0 && item.source.size() <= 120
+        && item.url is string && item.url.size() > 0 && item.url.size() <= 1000
+        && item.url.matches('^https?://.+')
+        && item.publishedAt is string && item.publishedAt.size() <= 64
+        && item.category in ['World', 'India', 'Tech'];
+    }
+
+    function isValidEdition(data) {
+      return data.keys().hasAll([
+          'stories',
+          'updatedAt',
+          'isAiGenerated',
+          'feedCount',
+          'fetchedCount'
+        ])
+        && data.keys().hasOnly([
+          'stories',
+          'updatedAt',
+          'isAiGenerated',
+          'feedCount',
+          'fetchedCount'
+        ])
+        && data.stories is list
+        && data.stories.size() > 0
+        && data.stories.size() <= 18
+        && isValidStory(data.stories[0])
+        && data.updatedAt is timestamp
+        && data.isAiGenerated is bool
+        && data.feedCount is int && data.feedCount >= 0 && data.feedCount <= 25
+        && data.fetchedCount is int && data.fetchedCount >= 0 && data.fetchedCount <= 250;
+    }
+
+    // Single public edition document with strict schema validation and 1-hour write throttle.
+    match /editions/{editionId} {
+      allow get: if editionId == 'latest';
+      allow list: if false;
+      allow delete: if false;
+
+      allow create: if editionId == 'latest'
+        && isValidEdition(incoming())
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidEdition(incoming())
+        && editionId == 'latest'
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'stories',
+          'updatedAt',
+          'isAiGenerated',
+          'feedCount',
+          'fetchedCount'
+        ])
+        && (
+          request.time > existing().updatedAt + duration.value(1, 'h')
+          || (existing().isAiGenerated == false && request.time > existing().updatedAt + duration.value(1, 'm'))
+        );
+    }
+  }
+}

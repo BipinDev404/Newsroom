@@ -1,0 +1,41 @@
+{
+  "entities": {
+    "Edition": {
+      "title": "Edition",
+      "description": "The latest curated news edition generated from RSS feeds and Gemini summarization.",
+      "type": "object",
+      "properties": {
+        "stories": {
+          "type": "array",
+          "description": "Up to 18 deduplicated and summarized news items."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when this edition was saved."
+        },
+        "isAiGenerated": {
+          "type": "boolean",
+          "description": "Whether summaries were produced by Gemini Flash (true) or RSS fallback (false)."
+        },
+        "feedCount": {
+          "type": "integer",
+          "description": "Number of RSS feeds that succeeded during fetch."
+        },
+        "fetchedCount": {
+          "type": "integer",
+          "description": "Total number of raw RSS items gathered before deduplication."
+        }
+      },
+      "required": ["stories", "updatedAt", "isAiGenerated", "feedCount", "fetchedCount"]
+    }
+  },
+  "firestore": {
+    "/editions/{editionId}": {
+      "schema": {
+        "$ref": "#/entities/Edition"
+      },
+      "description": "Public read-only news edition cache document keyed exclusively at 'latest'."
+    }
+  }
+}
