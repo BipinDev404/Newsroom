@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Category, Edition, Story } from '../src/types.ts';
+import { CATEGORIES, type Category, type CategoryCounts, type Edition, type Story } from '../src/types.ts';
 
 interface FirebaseAppletConfig {
   projectId: string;
@@ -8,7 +8,8 @@ interface FirebaseAppletConfig {
   apiKey: string;
 }
 
-const VALID_CATEGORIES = new Set<Category>(['World', 'India', 'Tech']);
+const VALID_CATEGORIES = new Set<Category>(CATEGORIES);
+const MAX_STORIES_PER_CATEGORY = 100;
 
 function loadFirebaseConfig(): FirebaseAppletConfig {
   const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
@@ -74,6 +75,7 @@ export function sanitizeStoryForRules(story: Story, index: number): Story | null
     url,
     publishedAt: clampString(story.publishedAt || new Date().toISOString(), 64),
     category,
+    isAiSummarized: Boolean(story.isAiSummarized),
   };
 }
 
@@ -99,6 +101,7 @@ function encodeStory(story: Story): FirestoreValue {
         url: { stringValue: story.url },
         publishedAt: { stringValue: story.publishedAt },
         category: { stringValue: story.category },
+        isAiSummarized: { booleanValue: Boolean(story.isAiSummarized) },
       },
     },
   };
@@ -118,115 +121,190 @@ function decodeStory(val: FirestoreValue, index: number): Story | null {
       url: fields.url?.stringValue ?? '',
       publishedAt: fields.publishedAt?.stringValue ?? '',
       category: (fields.category?.stringValue ?? 'World') as Category,
+      isAiSummarized: Boolean(fields.isAiSummarized?.booleanValue),
     },
     index,
   );
 }
 
-export async function loadLatestEditionFromFirestore(): Promise<Edition | null> {
-  const { apiKey } = getConfig();
-  const url = `${getBaseDocumentsUrl()}/editions/latest?key=${encodeURIComponent(apiKey)}`;
+export function computeCategoryCounts(stories: Story[]): CategoryCounts {
+  const counts: CategoryCounts = {
+    World: 0,
+    India: 0,
+    Tech: 0,
+    Business: 0,
+    Science: 0,
+    Sports: 0,
+    Entertainment: 0,
+    Health: 0,
+  };
+  for (const story of stories) {
+    if (VALID_CATEGORIES.has(story.category)) {
+      counts[story.category] += 1;
+    }
+  }
+  return counts;
+}
 
+function sortStoriesForDisplay(stories: Story[]): Story[] {
+  return [...stories].sort((a, b) => {
+    const msA = Date.parse(a.publishedAt) || 0;
+    const msB = Date.parse(b.publishedAt) || 0;
+    return msB - msA;
+  });
+}
+
+async function fetchCategoryShard(category: Category): Promise<Story[]> {
+  const { apiKey } = getConfig();
+  const url = `${getBaseDocumentsUrl()}/editions/cat_${encodeURIComponent(category)}?key=${encodeURIComponent(apiKey)}`;
   const response = await fetch(url, {
     method: 'GET',
     signal: AbortSignal.timeout(8000),
   });
-
-  if (response.status === 404) {
-    return null;
-  }
-  if (!response.ok) {
-    const body = await response.text().catch(() => '');
-    throw new Error(`Firestore read failed (${response.status}): ${body.slice(0, 200)}`);
-  }
-
+  if (response.status === 404) return [];
+  if (!response.ok) return [];
   const doc = (await response.json()) as { fields?: Record<string, FirestoreValue> };
-  const fields = doc.fields;
-  if (!fields) return null;
-
-  const rawStories = fields.stories?.arrayValue?.values ?? [];
-  const stories = rawStories
+  const rawStories = doc.fields?.stories?.arrayValue?.values ?? [];
+  return rawStories
     .map((entry, idx) => decodeStory(entry, idx))
     .filter((s): s is Story => s !== null);
+}
 
-  if (stories.length === 0) return null;
+export async function loadEditionFromFirestore(): Promise<Edition | null> {
+  const { apiKey } = getConfig();
+  const metaUrl = `${getBaseDocumentsUrl()}/editions/meta?key=${encodeURIComponent(apiKey)}`;
 
-  const updatedAtIso = fields.updatedAt?.timestampValue ?? new Date().toISOString();
+  const metaRes = await fetch(metaUrl, {
+    method: 'GET',
+    signal: AbortSignal.timeout(8000),
+  });
+
+  if (metaRes.status === 404) {
+    return null;
+  }
+  if (!metaRes.ok) {
+    const body = await metaRes.text().catch(() => '');
+    throw new Error(`Firestore meta read failed (${metaRes.status}): ${body.slice(0, 200)}`);
+  }
+
+  const metaDoc = (await metaRes.json()) as { fields?: Record<string, FirestoreValue> };
+  const metaFields = metaDoc.fields;
+  if (!metaFields) return null;
+
+  const shardResults = await Promise.all(CATEGORIES.map((cat) => fetchCategoryShard(cat)));
+  const allStories = sortStoriesForDisplay(shardResults.flat());
+  if (allStories.length === 0) return null;
+
+  const updatedAtIso = metaFields.updatedAt?.timestampValue ?? new Date().toISOString();
   const updatedAtMs = Date.parse(updatedAtIso);
+  const categoryCounts = computeCategoryCounts(allStories);
 
   return {
-    stories,
+    stories: allStories,
     updatedAt: Number.isNaN(updatedAtMs) ? new Date().toISOString() : updatedAtIso,
     updatedAtMs: Number.isNaN(updatedAtMs) ? 0 : updatedAtMs,
-    isAiGenerated: Boolean(fields.isAiGenerated?.booleanValue),
-    feedCount: Number.parseInt(fields.feedCount?.integerValue ?? '0', 10) || 0,
-    fetchedCount: Number.parseInt(fields.fetchedCount?.integerValue ?? '0', 10) || 0,
+    isAiGenerated: Boolean(metaFields.isAiGenerated?.booleanValue),
+    feedCount: Number.parseInt(metaFields.feedCount?.integerValue ?? '0', 10) || 0,
+    fetchedCount: Number.parseInt(metaFields.fetchedCount?.integerValue ?? '0', 10) || 0,
+    totalCount: allStories.length,
+    categoryCounts,
   };
 }
 
-export async function saveLatestEditionToFirestore(input: {
+export async function saveEditionToFirestore(input: {
   stories: Story[];
   isAiGenerated: boolean;
   feedCount: number;
   fetchedCount: number;
 }): Promise<boolean> {
   const { apiKey } = getConfig();
-  const sanitized = input.stories
-    .map((s, idx) => sanitizeStoryForRules(s, idx))
-    .filter((s): s is Story => s !== null)
-    .slice(0, 18);
+  const byCategory: Record<Category, Story[]> = {
+    World: [],
+    India: [],
+    Tech: [],
+    Business: [],
+    Science: [],
+    Sports: [],
+    Entertainment: [],
+    Health: [],
+  };
 
-  if (sanitized.length === 0) {
-    return false;
+  input.stories.forEach((rawStory, idx) => {
+    const sanitized = sanitizeStoryForRules(rawStory, idx);
+    if (!sanitized) return;
+    if (byCategory[sanitized.category].length < MAX_STORIES_PER_CATEGORY) {
+      byCategory[sanitized.category].push(sanitized);
+    }
+  });
+
+  const categoryCounts: CategoryCounts = {
+    World: byCategory.World.length,
+    India: byCategory.India.length,
+    Tech: byCategory.Tech.length,
+    Business: byCategory.Business.length,
+    Science: byCategory.Science.length,
+    Sports: byCategory.Sports.length,
+    Entertainment: byCategory.Entertainment.length,
+    Health: byCategory.Health.length,
+  };
+
+  const totalCount = Object.values(categoryCounts).reduce((sum, n) => sum + n, 0);
+  if (totalCount === 0) return false;
+
+  const feedCount = Math.max(0, Math.min(100, Math.trunc(input.feedCount)));
+  const fetchedCount = Math.max(0, Math.min(2000, Math.trunc(input.fetchedCount)));
+  const commitUrl = `${getBaseDocumentsUrl()}:commit?key=${encodeURIComponent(apiKey)}`;
+
+  const categoryCountsFields: Record<string, FirestoreValue> = {};
+  for (const cat of CATEGORIES) {
+    categoryCountsFields[cat] = { integerValue: String(categoryCounts[cat]) };
   }
 
-  const feedCount = Math.max(0, Math.min(25, Math.trunc(input.feedCount)));
-  const fetchedCount = Math.max(0, Math.min(250, Math.trunc(input.fetchedCount)));
-  const commitUrl = `${getBaseDocumentsUrl()}:commit?key=${encodeURIComponent(apiKey)}`;
-  const docName = getDocumentResourceName('editions/latest');
-
-  const body = {
-    writes: [
-      {
-        update: {
-          name: docName,
-          fields: {
-            stories: {
-              arrayValue: {
-                values: sanitized.map(encodeStory),
-              },
-            },
-            isAiGenerated: {
-              booleanValue: Boolean(input.isAiGenerated),
-            },
-            feedCount: {
-              integerValue: String(feedCount),
-            },
-            fetchedCount: {
-              integerValue: String(fetchedCount),
-            },
-          },
+  const writes = [
+    {
+      update: {
+        name: getDocumentResourceName('editions/meta'),
+        fields: {
+          isAiGenerated: { booleanValue: Boolean(input.isAiGenerated) },
+          feedCount: { integerValue: String(feedCount) },
+          fetchedCount: { integerValue: String(fetchedCount) },
+          totalCount: { integerValue: String(Math.min(1000, totalCount)) },
+          categoryCounts: { mapValue: { fields: categoryCountsFields } },
         },
-        updateTransforms: [
-          {
-            fieldPath: 'updatedAt',
-            setToServerValue: 'REQUEST_TIME',
-          },
-        ],
       },
-    ],
-  };
+      updateTransforms: [
+        { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+      ],
+    },
+    ...CATEGORIES.map((cat) => ({
+      update: {
+        name: getDocumentResourceName(`editions/cat_${cat}`),
+        fields: {
+          category: { stringValue: cat },
+          stories: {
+            arrayValue: {
+              values: byCategory[cat].map(encodeStory),
+            },
+          },
+          isAiGenerated: { booleanValue: Boolean(input.isAiGenerated) },
+        },
+      },
+      updateTransforms: [
+        { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+      ],
+    })),
+  ];
 
   const response = await fetch(commitUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(10000),
+    body: JSON.stringify({ writes }),
+    signal: AbortSignal.timeout(15000),
   });
 
   if (!response.ok) {
     const errText = await response.text().catch(() => '');
-    console.warn(`[firestore] Write rejected (${response.status}): ${errText.slice(0, 260)}`);
+    console.warn(`[firestore] Sharded write rejected (${response.status}): ${errText.slice(0, 320)}`);
     return false;
   }
 

@@ -1,4 +1,15 @@
-export type Category = 'World' | 'India' | 'Tech';
+export const CATEGORIES = [
+  'World',
+  'India',
+  'Tech',
+  'Business',
+  'Science',
+  'Sports',
+  'Entertainment',
+  'Health',
+] as const;
+
+export type Category = (typeof CATEGORIES)[number];
 
 export type TabFilter = 'All' | Category;
 
@@ -14,7 +25,10 @@ export interface Story {
   url: string;
   publishedAt: string;
   category: Category;
+  isAiSummarized?: boolean;
 }
+
+export type CategoryCounts = Record<Category, number>;
 
 export interface Edition {
   stories: Story[];
@@ -23,6 +37,8 @@ export interface Edition {
   isAiGenerated: boolean;
   feedCount: number;
   fetchedCount: number;
+  totalCount: number;
+  categoryCounts: CategoryCounts;
 }
 
 export interface NewsApiResponse {
@@ -30,4 +46,6 @@ export interface NewsApiResponse {
   updatedAt: string;
   refreshing: boolean;
   isAiGenerated: boolean;
+  totalCount: number;
+  categoryCounts: CategoryCounts;
 }

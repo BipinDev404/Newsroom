@@ -5,7 +5,7 @@ export interface FeedSource {
   name: string;
   url: string;
   categoryHint: Category;
-  type: 'rss' | 'atom' | 'google' | 'youtube';
+  type: 'rss' | 'atom' | 'google' | 'youtube' | 'rdf';
 }
 
 export interface RawFeedItem {
@@ -19,88 +19,74 @@ export interface RawFeedItem {
   categoryHint: Category;
 }
 
-const MAX_ITEMS_PER_FEED = 6;
-const FEED_TIMEOUT_MS = 8000;
+const MAX_ITEMS_PER_FEED = 20;
+const FEED_TIMEOUT_MS = 7000;
+const FETCH_CONCURRENCY = 12;
 
 export const FEED_SOURCES: FeedSource[] = [
-  {
-    name: 'BBC News',
-    url: 'https://feeds.bbci.co.uk/news/world/rss.xml',
-    categoryHint: 'World',
-    type: 'rss',
-  },
-  {
-    name: 'BBC News India',
-    url: 'https://feeds.bbci.co.uk/news/world/asia/india/rss.xml',
-    categoryHint: 'India',
-    type: 'rss',
-  },
-  {
-    name: 'Al Jazeera',
-    url: 'https://www.aljazeera.com/xml/rss/all.xml',
-    categoryHint: 'World',
-    type: 'rss',
-  },
-  {
-    name: 'TechCrunch',
-    url: 'https://techcrunch.com/feed/',
-    categoryHint: 'Tech',
-    type: 'rss',
-  },
-  {
-    name: 'The Verge',
-    url: 'https://www.theverge.com/rss/index.xml',
-    categoryHint: 'Tech',
-    type: 'atom',
-  },
-  {
-    name: 'Ars Technica',
-    url: 'https://feeds.arstechnica.com/arstechnica/index',
-    categoryHint: 'Tech',
-    type: 'rss',
-  },
-  {
-    name: 'Hacker News',
-    url: 'https://hnrss.org/frontpage',
-    categoryHint: 'Tech',
-    type: 'rss',
-  },
-  {
-    name: 'Google News',
-    url: 'https://news.google.com/rss/search?q=geopolitics&hl=en-IN&gl=IN&ceid=IN:en',
-    categoryHint: 'World',
-    type: 'google',
-  },
-  {
-    name: 'Google News',
-    url: 'https://news.google.com/rss/search?q=technology&hl=en-IN&gl=IN&ceid=IN:en',
-    categoryHint: 'Tech',
-    type: 'google',
-  },
-  {
-    name: 'BBC News (YouTube)',
-    url: 'https://www.youtube.com/feeds/videos.xml?channel_id=UC16niRr50-MSBwiO3YDb3RA',
-    categoryHint: 'World',
-    type: 'youtube',
-  },
-  {
-    name: 'Al Jazeera (YouTube)',
-    url: 'https://www.youtube.com/feeds/videos.xml?channel_id=UCNye-wNBqNL5ZzHSJj3l8Bg',
-    categoryHint: 'World',
-    type: 'youtube',
-  },
-  {
-    name: 'TechCrunch (YouTube)',
-    url: 'https://www.youtube.com/feeds/videos.xml?channel_id=UCCjyq_K1Xwfg8Lndy7lKMpA',
-    categoryHint: 'Tech',
-    type: 'youtube',
-  },
-  {
-    name: 'The Verge (YouTube)',
-    url: 'https://www.youtube.com/feeds/videos.xml?channel_id=UCddiUEpeqJcYeBxX1IVBKvQ',
-    categoryHint: 'Tech',
-    type: 'youtube',
-  },
+  // World (8)
+  { name: 'BBC News', url: 'https://feeds.bbci.co.uk/news/world/rss.xml', categoryHint: 'World', type: 'rss' },
+  { name: 'Al Jazeera', url: 'https://www.aljazeera.com/xml/rss/all.xml', categoryHint: 'World', type: 'rss' },
+  { name: 'NPR World', url: 'https://feeds.npr.org/1004/rss.xml', categoryHint: 'World', type: 'rss' },
+  { name: 'The Guardian', url: 'https://www.theguardian.com/world/rss', categoryHint: 'World', type: 'rss' },
+  { name: 'Deutsche Welle', url: 'https://rss.dw.com/rdf/rss-en-world', categoryHint: 'World', type: 'rdf' },
+  { name: 'Google News', url: 'https://news.google.com/rss/search?q=geopolitics&hl=en-IN&gl=IN&ceid=IN:en', categoryHint: 'World', type: 'google' },
+  { name: 'BBC News (YouTube)', url: 'https://www.youtube.com/feeds/videos.xml?channel_id=UC16niRr50-MSBwiO3YDb3RA', categoryHint: 'World', type: 'youtube' },
+  { name: 'Al Jazeera (YouTube)', url: 'https://www.youtube.com/feeds/videos.xml?channel_id=UCNye-wNBqNL5ZzHSJj3l8Bg', categoryHint: 'World', type: 'youtube' },
+
+  // India (7)
+  { name: 'BBC News India', url: 'https://feeds.bbci.co.uk/news/world/asia/india/rss.xml', categoryHint: 'India', type: 'rss' },
+  { name: 'The Hindu', url: 'https://www.thehindu.com/news/national/feeder/default.rss', categoryHint: 'India', type: 'rss' },
+  { name: 'Times of India', url: 'https://timesofindia.indiatimes.com/rssfeedstopstories.cms', categoryHint: 'India', type: 'rss' },
+  { name: 'NDTV', url: 'https://feeds.feedburner.com/ndtvnews-india-news', categoryHint: 'India', type: 'rss' },
+  { name: 'Indian Express', url: 'https://indianexpress.com/section/india/feed/', categoryHint: 'India', type: 'rss' },
+  { name: 'Hindustan Times', url: 'https://www.hindustantimes.com/feeds/rss/india-news/rssfeed.xml', categoryHint: 'India', type: 'rss' },
+  { name: 'Google News', url: 'https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en', categoryHint: 'India', type: 'google' },
+
+  // Tech (8)
+  { name: 'TechCrunch', url: 'https://techcrunch.com/feed/', categoryHint: 'Tech', type: 'rss' },
+  { name: 'The Verge', url: 'https://www.theverge.com/rss/index.xml', categoryHint: 'Tech', type: 'atom' },
+  { name: 'Ars Technica', url: 'https://feeds.arstechnica.com/arstechnica/index', categoryHint: 'Tech', type: 'rss' },
+  { name: 'Wired', url: 'https://www.wired.com/feed/rss', categoryHint: 'Tech', type: 'rss' },
+  { name: 'Hacker News', url: 'https://hnrss.org/frontpage', categoryHint: 'Tech', type: 'rss' },
+  { name: 'Google News', url: 'https://news.google.com/rss/search?q=technology&hl=en-IN&gl=IN&ceid=IN:en', categoryHint: 'Tech', type: 'google' },
+  { name: 'TechCrunch (YouTube)', url: 'https://www.youtube.com/feeds/videos.xml?channel_id=UCCjyq_K1Xwfg8Lndy7lKMpA', categoryHint: 'Tech', type: 'youtube' },
+  { name: 'The Verge (YouTube)', url: 'https://www.youtube.com/feeds/videos.xml?channel_id=UCddiUEpeqJcYeBxX1IVBKvQ', categoryHint: 'Tech', type: 'youtube' },
+
+  // Business (6)
+  { name: 'BBC Business', url: 'https://feeds.bbci.co.uk/news/business/rss.xml', categoryHint: 'Business', type: 'rss' },
+  { name: 'Economic Times', url: 'https://economictimes.indiatimes.com/rssfeedstopstories.cms', categoryHint: 'Business', type: 'rss' },
+  { name: 'CNBC', url: 'https://www.cnbc.com/id/100003114/device/rss/rss.html', categoryHint: 'Business', type: 'rss' },
+  { name: 'Mint', url: 'https://www.livemint.com/rss/news', categoryHint: 'Business', type: 'rss' },
+  { name: 'The Guardian Business', url: 'https://www.theguardian.com/uk/business/rss', categoryHint: 'Business', type: 'rss' },
+  { name: 'Google News', url: 'https://news.google.com/rss/topics/CAAqJggKIiBDQkFTRWdvSUwyMHZNRGx6TVdZU0FtVnVHZ0pKVGlnQVAB?hl=en-IN&gl=IN&ceid=IN:en', categoryHint: 'Business', type: 'google' },
+
+  // Science (5)
+  { name: 'BBC Science', url: 'https://feeds.bbci.co.uk/news/science_and_environment/rss.xml', categoryHint: 'Science', type: 'rss' },
+  { name: 'NASA', url: 'https://www.nasa.gov/rss/dyn/breaking_news.rss', categoryHint: 'Science', type: 'rss' },
+  { name: 'ScienceDaily', url: 'https://www.sciencedaily.com/rss/all.xml', categoryHint: 'Science', type: 'rss' },
+  { name: 'Phys.org', url: 'https://phys.org/rss-feed/', categoryHint: 'Science', type: 'rss' },
+  { name: 'The Guardian Science', url: 'https://www.theguardian.com/science/rss', categoryHint: 'Science', type: 'rss' },
+
+  // Sports (5)
+  { name: 'BBC Sport', url: 'https://feeds.bbci.co.uk/sport/rss.xml', categoryHint: 'Sports', type: 'rss' },
+  { name: 'ESPN', url: 'https://www.espn.com/espn/rss/news', categoryHint: 'Sports', type: 'rss' },
+  { name: 'The Guardian Sport', url: 'https://www.theguardian.com/uk/sport/rss', categoryHint: 'Sports', type: 'rss' },
+  { name: 'Times of India Sports', url: 'https://timesofindia.indiatimes.com/rssfeeds/4719148.cms', categoryHint: 'Sports', type: 'rss' },
+  { name: 'NDTV Sports', url: 'https://feeds.feedburner.com/ndtvsports-latest', categoryHint: 'Sports', type: 'rss' },
+
+  // Entertainment (5)
+  { name: 'BBC Entertainment', url: 'https://feeds.bbci.co.uk/news/entertainment_and_arts/rss.xml', categoryHint: 'Entertainment', type: 'rss' },
+  { name: 'Variety', url: 'https://variety.com/feed/', categoryHint: 'Entertainment', type: 'rss' },
+  { name: 'Hollywood Reporter', url: 'https://www.hollywoodreporter.com/feed/', categoryHint: 'Entertainment', type: 'rss' },
+  { name: 'The Guardian Culture', url: 'https://www.theguardian.com/uk/culture/rss', categoryHint: 'Entertainment', type: 'rss' },
+  { name: 'Times of India Ent.', url: 'https://timesofindia.indiatimes.com/rssfeeds/1081479906.cms', categoryHint: 'Entertainment', type: 'rss' },
+
+  // Health (4)
+  { name: 'BBC Health', url: 'https://feeds.bbci.co.uk/news/health/rss.xml', categoryHint: 'Health', type: 'rss' },
+  { name: 'NPR Health', url: 'https://feeds.npr.org/1128/rss.xml', categoryHint: 'Health', type: 'rss' },
+  { name: 'WHO', url: 'https://www.who.int/rss-feeds/news-english.xml', categoryHint: 'Health', type: 'rss' },
+  { name: 'Google News', url: 'https://news.google.com/rss/topics/CAAqIQgKIhtDQkFTRGdvSUwyMHZNR3QwTlRFU0FtVnVLQUFQAQ?hl=en-IN&gl=IN&ceid=IN:en', categoryHint: 'Health', type: 'google' },
 ];
 
 const xmlParser = new XMLParser({
@@ -146,7 +132,7 @@ function decodeHtmlEntities(input: string): string {
     });
 }
 
-export function cleanPlainText(raw: string, maxLen = 600): string {
+export function cleanPlainText(raw: string, maxLen = 500): string {
   if (!raw) return '';
   const withoutTags = raw
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
@@ -214,53 +200,66 @@ function stripTrailingSource(title: string, sourceName: string): string {
   return title;
 }
 
+function parseRssItems(
+  items: Record<string, unknown>[],
+  feed: FeedSource,
+): Omit<RawFeedItem, 'id'>[] {
+  const results: Omit<RawFeedItem, 'id'>[] = [];
+  for (const item of items) {
+    const rawTitle = cleanPlainText(extractText(item.title), 380);
+    const rawLink = extractText(item.link) || String(item['@_rdf:about'] ?? '');
+    const url = sanitizeHttpUrl(rawLink);
+    if (!rawTitle || !url) continue;
+
+    let sourceName = feed.name;
+    if (feed.type === 'google') {
+      const itemSource = cleanPlainText(extractText(item.source), 100);
+      if (itemSource) sourceName = itemSource;
+    }
+
+    const title = feed.type === 'google' ? stripTrailingSource(rawTitle, sourceName) : rawTitle;
+    const rawDesc = extractText(item.description) || extractText(item['content:encoded']) || '';
+    let description = cleanPlainText(rawDesc, 450);
+
+    if (feed.type === 'google' && description.toLowerCase().includes(title.toLowerCase().slice(0, 30))) {
+      description = '';
+    }
+    if (feed.name === 'Hacker News' && description.startsWith('Article URL:')) {
+      description = '';
+    }
+
+    const pubRaw =
+      extractText(item.pubDate) ||
+      extractText(item['dc:date']) ||
+      extractText(item.published) ||
+      extractText(item.updated);
+    const { iso, ms } = parseTimestamp(pubRaw);
+
+    results.push({
+      title,
+      description,
+      source: sourceName.slice(0, 120),
+      url,
+      publishedAt: iso,
+      publishedMs: ms,
+      categoryHint: feed.categoryHint,
+    });
+  }
+  return results;
+}
+
 function parseFeedXml(xml: string, feed: FeedSource): Omit<RawFeedItem, 'id'>[] {
   const parsed = xmlParser.parse(xml) as Record<string, unknown>;
-  const results: Omit<RawFeedItem, 'id'>[] = [];
+  let results: Omit<RawFeedItem, 'id'>[] = [];
 
   if (parsed.rss && typeof parsed.rss === 'object') {
     const channel = (parsed.rss as Record<string, unknown>).channel as Record<string, unknown> | undefined;
     const items = asArray(channel?.item as Record<string, unknown> | Record<string, unknown>[]);
-    for (const item of items) {
-      const rawTitle = cleanPlainText(extractText(item.title), 380);
-      const rawLink = extractText(item.link);
-      const url = sanitizeHttpUrl(rawLink);
-      if (!rawTitle || !url) continue;
-
-      let sourceName = feed.name;
-      if (feed.type === 'google') {
-        const itemSource = cleanPlainText(extractText(item.source), 100);
-        if (itemSource) sourceName = itemSource;
-      }
-
-      const title = feed.type === 'google' ? stripTrailingSource(rawTitle, sourceName) : rawTitle;
-      const rawDesc =
-        extractText(item.description) ||
-        extractText(item['content:encoded']) ||
-        '';
-      let description = cleanPlainText(rawDesc, 500);
-      // Avoid noisy Google News descriptions that simply repeat the headline and source.
-      if (feed.type === 'google' && description.toLowerCase().includes(title.toLowerCase().slice(0, 30))) {
-        description = '';
-      }
-      // Avoid Hacker News boilerplate "Article URL: ... Comments URL: ..."
-      if (feed.name === 'Hacker News' && description.startsWith('Article URL:')) {
-        description = '';
-      }
-
-      const pubRaw = extractText(item.pubDate) || extractText(item['dc:date']);
-      const { iso, ms } = parseTimestamp(pubRaw);
-
-      results.push({
-        title,
-        description,
-        source: sourceName.slice(0, 120),
-        url,
-        publishedAt: iso,
-        publishedMs: ms,
-        categoryHint: feed.categoryHint,
-      });
-    }
+    results = parseRssItems(items, feed);
+  } else if (parsed['rdf:RDF'] && typeof parsed['rdf:RDF'] === 'object') {
+    const rdf = parsed['rdf:RDF'] as Record<string, unknown>;
+    const items = asArray(rdf.item as Record<string, unknown> | Record<string, unknown>[]);
+    results = parseRssItems(items, feed);
   } else if (parsed.feed && typeof parsed.feed === 'object') {
     const entries = asArray(
       (parsed.feed as Record<string, unknown>).entry as Record<string, unknown> | Record<string, unknown>[],
@@ -277,7 +276,7 @@ function parseFeedXml(xml: string, feed: FeedSource): Omit<RawFeedItem, 'id'>[] 
       } else {
         rawDesc = extractText(entry.summary) || extractText(entry.content);
       }
-      const description = cleanPlainText(rawDesc, 500);
+      const description = cleanPlainText(rawDesc, 450);
 
       const pubRaw = extractText(entry.published) || extractText(entry.updated);
       const { iso, ms } = parseTimestamp(pubRaw);
@@ -308,11 +307,11 @@ async function fetchSingleFeed(feed: FeedSource): Promise<Omit<RawFeedItem, 'id'
     },
   });
   if (!response.ok) {
-    throw new Error(`HTTP ${response.status} from ${feed.name}`);
+    throw new Error(`HTTP ${response.status}`);
   }
   const xml = await response.text();
   if (!xml.trim()) {
-    throw new Error(`Empty response from ${feed.name}`);
+    throw new Error('Empty response');
   }
   return parseFeedXml(xml, feed);
 }
@@ -321,26 +320,32 @@ export async function fetchAllFeeds(): Promise<{
   items: RawFeedItem[];
   succeededFeeds: number;
 }> {
-  const settled = await Promise.allSettled(FEED_SOURCES.map((feed) => fetchSingleFeed(feed)));
   const items: RawFeedItem[] = [];
   let succeededFeeds = 0;
 
-  settled.forEach((result, index) => {
-    const feed = FEED_SOURCES[index];
-    if (result.status === 'fulfilled') {
-      if (result.value.length > 0) {
-        succeededFeeds += 1;
-        for (const item of result.value) {
-          items.push({
-            ...item,
-            id: `item-${items.length}`,
-          });
+  for (let start = 0; start < FEED_SOURCES.length; start += FETCH_CONCURRENCY) {
+    const batch = FEED_SOURCES.slice(start, start + FETCH_CONCURRENCY);
+    const settled = await Promise.allSettled(batch.map((feed) => fetchSingleFeed(feed)));
+
+    settled.forEach((result, offset) => {
+      const feed = batch[offset];
+      if (result.status === 'fulfilled') {
+        if (result.value.length > 0) {
+          succeededFeeds += 1;
+          for (const item of result.value) {
+            items.push({
+              ...item,
+              id: `raw-${items.length}`,
+            });
+          }
         }
+      } else {
+        console.warn(
+          `[feeds] Skipped ${feed.name} (${feed.categoryHint}): ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`,
+        );
       }
-    } else {
-      console.warn(`[feeds] Skipped ${feed.name}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`);
-    }
-  });
+    });
+  }
 
   return { items, succeededFeeds };
 }

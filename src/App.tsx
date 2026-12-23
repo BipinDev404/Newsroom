@@ -7,14 +7,16 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { doc, getDoc } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import type { Category, Language, NewsApiResponse, Story, TabFilter } from './types';
+import { CATEGORIES, type Category, type Language, type NewsApiResponse, type Story, type TabFilter } from './types';
 
-const TABS: TabFilter[] = ['All', 'World', 'India', 'Tech'];
+const TABS: TabFilter[] = ['All', ...CATEGORIES];
+const PAGE_SIZE = 40;
 
 const LABELS = {
   en: {
     updated: 'Updated',
     updating: 'Updating…',
+    stories: 'stories',
     searchPlaceholder: 'Search',
     clearSearch: 'Clear',
     original: 'Original',
@@ -22,22 +24,34 @@ const LABELS = {
     error: 'Unable to load news right now.',
     retry: 'Try again',
     empty: 'No matching stories.',
+    loadMore: 'Load more',
     aiNote: 'Summaries are written by AI.',
     tabs: {
       All: 'All',
       World: 'World',
       India: 'India',
       Tech: 'Tech',
+      Business: 'Business',
+      Science: 'Science',
+      Sports: 'Sports',
+      Entertainment: 'Entertainment',
+      Health: 'Health',
     } as Record<TabFilter, string>,
     categories: {
       World: 'World',
       India: 'India',
       Tech: 'Tech',
+      Business: 'Business',
+      Science: 'Science',
+      Sports: 'Sports',
+      Entertainment: 'Entertainment',
+      Health: 'Health',
     } as Record<Category, string>,
   },
   hi: {
     updated: 'अपडेट',
     updating: 'अपडेट हो रहा है…',
+    stories: 'समाचार',
     searchPlaceholder: 'खोजें',
     clearSearch: 'हटाएं',
     original: 'मूल लेख',
@@ -45,17 +59,28 @@ const LABELS = {
     error: 'अभी समाचार लोड नहीं हो पाए।',
     retry: 'पुनः प्रयास करें',
     empty: 'कोई मेल खाने वाला समाचार नहीं मिला।',
+    loadMore: 'और दिखाएं',
     aiNote: 'सारांश AI द्वारा लिखे गए हैं।',
     tabs: {
       All: 'सभी',
       World: 'विश्व',
       India: 'भारत',
       Tech: 'टेक',
+      Business: 'व्यापार',
+      Science: 'विज्ञान',
+      Sports: 'खेल',
+      Entertainment: 'मनोरंजन',
+      Health: 'स्वास्थ्य',
     } as Record<TabFilter, string>,
     categories: {
       World: 'विश्व',
       India: 'भारत',
       Tech: 'टेक',
+      Business: 'व्यापार',
+      Science: 'विज्ञान',
+      Sports: 'खेल',
+      Entertainment: 'मनोरंजन',
+      Health: 'स्वास्थ्य',
     } as Record<Category, string>,
   },
 };
@@ -156,6 +181,8 @@ function StoryBlock({
       )}
 
       <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-neutral-500 dark:text-neutral-400 tabular-nums">
+        <span>{copy.categories[story.category]}</span>
+        <span aria-hidden="true">·</span>
         <span>{story.source}</span>
         {timeText && (
           <>
@@ -188,6 +215,7 @@ function NewsroomApp() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [tab, setTab] = useState<TabFilter>('All');
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [lang, setLang] = useState<Language>(() => {
     try {
       return window.localStorage.getItem('newsroom-lang') === 'hi' ? 'hi' : 'en';
@@ -213,6 +241,10 @@ function NewsroomApp() {
   useEffect(() => {
     document.documentElement.lang = lang;
   }, [lang]);
+
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+  }, [tab, query]);
 
   const fetchFromServer = async (isPoll = false) => {
     if (!isPoll) {
@@ -240,14 +272,22 @@ function NewsroomApp() {
       }
     } catch {
       if (!isPoll) {
-        // Fallback: try reading cached latest edition directly from Firestore via Web SDK.
         try {
-          const snap = await getDoc(doc(db, 'editions', 'latest'));
-          if (snap.exists()) {
-            const raw = snap.data();
-            if (Array.isArray(raw.stories) && raw.stories.length > 0) {
-              setStories(raw.stories as Story[]);
-              const ts = raw.updatedAt?.toDate?.();
+          const metaSnap = await getDoc(doc(db, 'editions', 'meta'));
+          if (metaSnap.exists()) {
+            const shardSnaps = await Promise.all(
+              CATEGORIES.map((cat) => getDoc(doc(db, 'editions', `cat_${cat}`))),
+            );
+            const recovered: Story[] = [];
+            for (const snap of shardSnaps) {
+              if (snap.exists() && Array.isArray(snap.data().stories)) {
+                recovered.push(...(snap.data().stories as Story[]));
+              }
+            }
+            if (recovered.length > 0) {
+              recovered.sort((a, b) => (Date.parse(b.publishedAt) || 0) - (Date.parse(a.publishedAt) || 0));
+              setStories(recovered);
+              const ts = metaSnap.data().updatedAt?.toDate?.();
               setUpdatedAt(ts instanceof Date ? ts.toISOString() : '');
               setError(false);
               setLoading(false);
@@ -256,7 +296,7 @@ function NewsroomApp() {
           }
         } catch (fsError) {
           try {
-            handleFirestoreError(fsError, OperationType.GET, 'editions/latest');
+            handleFirestoreError(fsError, OperationType.GET, 'editions/meta');
           } catch {
             // Structured error logged by handleFirestoreError.
           }
@@ -286,13 +326,16 @@ function NewsroomApp() {
         story.headlineHi.toLowerCase().includes(normalizedQuery) ||
         story.summaryEn.toLowerCase().includes(normalizedQuery) ||
         story.summaryHi.toLowerCase().includes(normalizedQuery) ||
-        story.source.toLowerCase().includes(normalizedQuery)
+        story.source.toLowerCase().includes(normalizedQuery) ||
+        story.category.toLowerCase().includes(normalizedQuery)
       );
     });
   }, [stories, tab, query]);
 
-  const leadStory = filteredStories[0] ?? null;
-  const remainingStories = filteredStories.slice(1);
+  const visibleStories = filteredStories.slice(0, visibleCount);
+  const leadStory = visibleStories[0] ?? null;
+  const remainingStories = visibleStories.slice(1);
+  const remainingCount = Math.max(0, filteredStories.length - visibleStories.length);
   const formattedUpdated = updatedAt ? formatUpdatedTime(updatedAt, lang) : '';
 
   return (
@@ -304,36 +347,34 @@ function NewsroomApp() {
               Newsroom
             </h1>
 
-            <div className="flex items-center gap-4 text-xs shrink-0">
-              <div className="flex items-center gap-2 whitespace-nowrap">
-                <button
-                  type="button"
-                  onClick={() => handleLangChange('en')}
-                  aria-pressed={lang === 'en'}
-                  className={
-                    lang === 'en'
-                      ? 'font-semibold text-blue-700 underline underline-offset-4 dark:text-blue-400'
-                      : 'text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100'
-                  }
-                >
-                  EN
-                </button>
-                <span className="text-neutral-300 dark:text-neutral-700" aria-hidden="true">
-                  /
-                </span>
-                <button
-                  type="button"
-                  onClick={() => handleLangChange('hi')}
-                  aria-pressed={lang === 'hi'}
-                  className={
-                    lang === 'hi'
-                      ? 'font-semibold text-blue-700 underline underline-offset-4 dark:text-blue-400'
-                      : 'text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100'
-                  }
-                >
-                  हिन्दी
-                </button>
-              </div>
+            <div className="flex items-center gap-2 text-xs whitespace-nowrap shrink-0">
+              <button
+                type="button"
+                onClick={() => handleLangChange('en')}
+                aria-pressed={lang === 'en'}
+                className={
+                  lang === 'en'
+                    ? 'font-semibold text-blue-700 underline underline-offset-4 dark:text-blue-400'
+                    : 'text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100'
+                }
+              >
+                EN
+              </button>
+              <span className="text-neutral-300 dark:text-neutral-700" aria-hidden="true">
+                /
+              </span>
+              <button
+                type="button"
+                onClick={() => handleLangChange('hi')}
+                aria-pressed={lang === 'hi'}
+                className={
+                  lang === 'hi'
+                    ? 'font-semibold text-blue-700 underline underline-offset-4 dark:text-blue-400'
+                    : 'text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100'
+                }
+              >
+                हिन्दी
+              </button>
             </div>
           </div>
 
@@ -342,7 +383,7 @@ function NewsroomApp() {
               {refreshing
                 ? copy.updating
                 : formattedUpdated
-                  ? `${copy.updated} ${formattedUpdated}`
+                  ? `${copy.updated} ${formattedUpdated} · ${filteredStories.length} ${copy.stories}`
                   : ''}
             </p>
 
@@ -370,7 +411,7 @@ function NewsroomApp() {
 
         <nav
           aria-label="Categories"
-          className="flex items-center gap-6 overflow-x-auto border-b border-neutral-200 dark:border-neutral-800"
+          className="flex items-center gap-5 overflow-x-auto border-b border-neutral-200 dark:border-neutral-800"
         >
           {TABS.map((item) => {
             const active = tab === item;
@@ -412,12 +453,26 @@ function NewsroomApp() {
           ) : !leadStory ? (
             <p className="py-16 text-sm text-neutral-500 dark:text-neutral-400">{copy.empty}</p>
           ) : (
-            <div className="divide-y divide-neutral-200 dark:divide-neutral-800">
-              <StoryBlock story={leadStory} lang={lang} isLead />
-              {remainingStories.map((story) => (
-                <StoryBlock key={story.id} story={story} lang={lang} isLead={false} />
-              ))}
-            </div>
+            <>
+              <div className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                <StoryBlock story={leadStory} lang={lang} isLead />
+                {remainingStories.map((story) => (
+                  <StoryBlock key={story.id} story={story} lang={lang} isLead={false} />
+                ))}
+              </div>
+
+              {remainingCount > 0 && (
+                <div className="border-t border-neutral-200 pt-6 dark:border-neutral-800">
+                  <button
+                    type="button"
+                    onClick={() => setVisibleCount((prev) => prev + PAGE_SIZE)}
+                    className="w-full border border-neutral-300 py-3 text-sm font-medium text-blue-700 hover:border-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:border-neutral-700 dark:text-blue-400 dark:hover:border-blue-400 dark:focus-visible:outline-blue-400 tabular-nums"
+                  >
+                    {copy.loadMore} ({remainingCount})
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </main>
 

@@ -19,6 +19,23 @@ service cloud.firestore {
       return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidCategory(cat) {
+      return cat in ['World', 'India', 'Tech', 'Business', 'Science', 'Sports', 'Entertainment', 'Health'];
+    }
+
+    function isValidShardId(editionId) {
+      return editionId in [
+        'cat_World',
+        'cat_India',
+        'cat_Tech',
+        'cat_Business',
+        'cat_Science',
+        'cat_Sports',
+        'cat_Entertainment',
+        'cat_Health'
+      ];
+    }
+
     function isValidStory(item) {
       return item is map
         && item.keys().hasAll([
@@ -41,7 +58,8 @@ service cloud.firestore {
           'source',
           'url',
           'publishedAt',
-          'category'
+          'category',
+          'isAiSummarized'
         ])
         && isValidId(item.id)
         && item.headline is string && item.headline.size() > 0 && item.headline.size() <= 400
@@ -52,58 +70,117 @@ service cloud.firestore {
         && item.url is string && item.url.size() > 0 && item.url.size() <= 1000
         && item.url.matches('^https?://.+')
         && item.publishedAt is string && item.publishedAt.size() <= 64
-        && item.category in ['World', 'India', 'Tech'];
+        && isValidCategory(item.category)
+        && (!('isAiSummarized' in item) || item.isAiSummarized is bool);
     }
 
-    function isValidEdition(data) {
+    function isValidCategoryCounts(counts) {
+      return counts is map
+        && counts.keys().hasAll(['World', 'India', 'Tech', 'Business', 'Science', 'Sports', 'Entertainment', 'Health'])
+        && counts.keys().hasOnly(['World', 'India', 'Tech', 'Business', 'Science', 'Sports', 'Entertainment', 'Health'])
+        && counts.World is int && counts.World >= 0 && counts.World <= 120
+        && counts.India is int && counts.India >= 0 && counts.India <= 120
+        && counts.Tech is int && counts.Tech >= 0 && counts.Tech <= 120
+        && counts.Business is int && counts.Business >= 0 && counts.Business <= 120
+        && counts.Science is int && counts.Science >= 0 && counts.Science <= 120
+        && counts.Sports is int && counts.Sports >= 0 && counts.Sports <= 120
+        && counts.Entertainment is int && counts.Entertainment >= 0 && counts.Entertainment <= 120
+        && counts.Health is int && counts.Health >= 0 && counts.Health <= 120;
+    }
+
+    function isValidMeta(data) {
       return data.keys().hasAll([
-          'stories',
           'updatedAt',
           'isAiGenerated',
           'feedCount',
-          'fetchedCount'
+          'fetchedCount',
+          'totalCount',
+          'categoryCounts'
         ])
         && data.keys().hasOnly([
-          'stories',
           'updatedAt',
           'isAiGenerated',
           'feedCount',
-          'fetchedCount'
+          'fetchedCount',
+          'totalCount',
+          'categoryCounts'
         ])
-        && data.stories is list
-        && data.stories.size() > 0
-        && data.stories.size() <= 18
-        && isValidStory(data.stories[0])
         && data.updatedAt is timestamp
         && data.isAiGenerated is bool
-        && data.feedCount is int && data.feedCount >= 0 && data.feedCount <= 25
-        && data.fetchedCount is int && data.fetchedCount >= 0 && data.fetchedCount <= 250;
+        && data.feedCount is int && data.feedCount >= 0 && data.feedCount <= 100
+        && data.fetchedCount is int && data.fetchedCount >= 0 && data.fetchedCount <= 2000
+        && data.totalCount is int && data.totalCount >= 0 && data.totalCount <= 1000
+        && isValidCategoryCounts(data.categoryCounts);
     }
 
-    // Single public edition document with strict schema validation and 1-hour write throttle.
+    function isValidShard(editionId, data) {
+      return data.keys().hasAll([
+          'category',
+          'stories',
+          'updatedAt',
+          'isAiGenerated'
+        ])
+        && data.keys().hasOnly([
+          'category',
+          'stories',
+          'updatedAt',
+          'isAiGenerated'
+        ])
+        && isValidCategory(data.category)
+        && editionId == 'cat_' + data.category
+        && data.stories is list
+        && data.stories.size() <= 120
+        && (data.stories.size() == 0 || isValidStory(data.stories[0]))
+        && data.updatedAt is timestamp
+        && data.isAiGenerated is bool;
+    }
+
+    function canWriteByThrottle() {
+      return request.time > existing().updatedAt + duration.value(1, 'h')
+        || (existing().isAiGenerated == false && request.time > existing().updatedAt + duration.value(1, 'm'));
+    }
+
+    // Edition metadata and per-category shards (up to 120 stories per category).
     match /editions/{editionId} {
-      allow get: if editionId == 'latest';
+      allow get: if editionId == 'meta' || isValidShardId(editionId) || editionId == 'latest';
       allow list: if false;
       allow delete: if false;
 
-      allow create: if editionId == 'latest'
-        && isValidEdition(incoming())
-        && incoming().updatedAt == request.time;
+      allow create: if (
+        editionId == 'meta'
+        && isValidMeta(incoming())
+        && incoming().updatedAt == request.time
+      ) || (
+        isValidShardId(editionId)
+        && isValidShard(editionId, incoming())
+        && incoming().updatedAt == request.time
+      );
 
-      allow update: if isValidEdition(incoming())
-        && editionId == 'latest'
+      allow update: if (
+        editionId == 'meta'
+        && isValidMeta(incoming())
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
-          'stories',
           'updatedAt',
           'isAiGenerated',
           'feedCount',
-          'fetchedCount'
+          'fetchedCount',
+          'totalCount',
+          'categoryCounts'
         ])
-        && (
-          request.time > existing().updatedAt + duration.value(1, 'h')
-          || (existing().isAiGenerated == false && request.time > existing().updatedAt + duration.value(1, 'm'))
-        );
+        && canWriteByThrottle()
+      ) || (
+        isValidShardId(editionId)
+        && isValidShard(editionId, incoming())
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'category',
+          'stories',
+          'updatedAt',
+          'isAiGenerated'
+        ])
+        && canWriteByThrottle()
+      );
     }
   }
 }

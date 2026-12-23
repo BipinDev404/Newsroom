@@ -5,15 +5,16 @@ import path from 'node:path';
 import type { Edition, NewsApiResponse } from './src/types.ts';
 import { fetchAllFeeds } from './server/feeds.ts';
 import {
-  loadLatestEditionFromFirestore,
-  saveLatestEditionToFirestore,
+  computeCategoryCounts,
+  loadEditionFromFirestore,
+  saveEditionToFirestore,
 } from './server/firestore.ts';
-import { buildFallbackStories, curateAndSummarizeWithGemini } from './server/summarize.ts';
+import { enrichBatchWithGemini, mergeAndDeduplicateStories } from './server/summarize.ts';
 
 const PORT = Number.parseInt(process.env.PORT ?? '3000', 10) || 3000;
 const ONE_HOUR_MS = 60 * 60 * 1000;
 const FALLBACK_RETRY_MS = 5 * 60 * 1000;
-const READ_CACHE_MS = 10 * 1000;
+const READ_CACHE_MS = 15 * 1000;
 
 let inFlightRefresh: Promise<Edition | null> | null = null;
 let memoryEdition: Edition | null = null;
@@ -26,7 +27,7 @@ async function getSavedEdition(): Promise<Edition | null> {
     return memoryEdition;
   }
   try {
-    const remote = await loadLatestEditionFromFirestore();
+    const remote = await loadEditionFromFirestore();
     lastFirestoreReadMs = now;
     if (remote) {
       memoryEdition = remote;
@@ -50,64 +51,43 @@ async function runRefresh(existing: Edition | null): Promise<Edition | null> {
       return existing;
     }
 
-    const aiStories = await curateAndSummarizeWithGemini(items);
-
-    if (aiStories && aiStories.length > 0) {
-      const savedOk = await saveLatestEditionToFirestore({
-        stories: aiStories,
-        isAiGenerated: true,
-        feedCount: succeededFeeds,
-        fetchedCount: items.length,
-      });
-
-      const updatedAtMs = Date.now();
-      const nextEdition: Edition = {
-        stories: aiStories,
-        updatedAt: new Date(updatedAtMs).toISOString(),
-        updatedAtMs,
-        isAiGenerated: true,
-        feedCount: succeededFeeds,
-        fetchedCount: items.length,
-      };
-
-      memoryEdition = nextEdition;
-      lastFirestoreReadMs = updatedAtMs;
-      lastFailedRefreshMs = savedOk ? 0 : updatedAtMs;
-      return nextEdition;
-    }
-
-    // Gemini failed: preserve existing saved news if available.
-    lastFailedRefreshMs = Date.now();
-    if (existing) {
+    const merged = mergeAndDeduplicateStories(existing?.stories ?? [], items);
+    if (merged.length === 0) {
+      lastFailedRefreshMs = Date.now();
       return existing;
     }
 
-    // No saved news exists yet: show raw RSS headlines as fallback and save once.
-    const fallbackStories = buildFallbackStories(items);
-    if (fallbackStories.length === 0) {
-      return null;
-    }
+    const { stories: enriched, isAiGenerated } = await enrichBatchWithGemini(merged);
+    const categoryCounts = computeCategoryCounts(enriched);
+    const totalCount = enriched.length;
 
-    await saveLatestEditionToFirestore({
-      stories: fallbackStories,
-      isAiGenerated: false,
+    const savedOk = await saveEditionToFirestore({
+      stories: enriched,
+      isAiGenerated,
       feedCount: succeededFeeds,
       fetchedCount: items.length,
     });
 
     const updatedAtMs = Date.now();
-    const fallbackEdition: Edition = {
-      stories: fallbackStories,
+    const nextEdition: Edition = {
+      stories: enriched,
       updatedAt: new Date(updatedAtMs).toISOString(),
       updatedAtMs,
-      isAiGenerated: false,
+      isAiGenerated,
       feedCount: succeededFeeds,
       fetchedCount: items.length,
+      totalCount,
+      categoryCounts,
     };
 
-    memoryEdition = fallbackEdition;
+    memoryEdition = nextEdition;
     lastFirestoreReadMs = updatedAtMs;
-    return fallbackEdition;
+    lastFailedRefreshMs = savedOk && isAiGenerated ? 0 : updatedAtMs;
+
+    console.log(
+      `[server] Refresh complete: ${succeededFeeds} feeds, ${items.length} fetched, ${totalCount} stored, ai=${isAiGenerated}, saved=${savedOk}`,
+    );
+    return nextEdition;
   } catch (error) {
     console.warn('[server] Refresh failed:', error instanceof Error ? error.message : String(error));
     lastFailedRefreshMs = Date.now();
@@ -130,6 +110,8 @@ function toResponse(edition: Edition, refreshing: boolean): NewsApiResponse {
     updatedAt: edition.updatedAt,
     refreshing,
     isAiGenerated: edition.isAiGenerated,
+    totalCount: edition.totalCount,
+    categoryCounts: edition.categoryCounts,
   };
 }
 
@@ -142,7 +124,6 @@ async function startServer() {
     const now = Date.now();
 
     if (!saved) {
-      // First visit ever: run one shared refresh and return it.
       const created = await startSingleFlightRefresh(null);
       if (!created) {
         res.status(503).json({ error: 'Unable to load news right now.' });
@@ -165,7 +146,6 @@ async function startServer() {
     }
 
     if (isStale && !inBackoff) {
-      // Kick off one background refresh while immediately returning saved news.
       void startSingleFlightRefresh(saved);
       res.setHeader('Cache-Control', 'no-store');
       res.json(toResponse(saved, true));

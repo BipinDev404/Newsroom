@@ -1,11 +1,14 @@
 import { GoogleGenAI } from '@google/genai';
-import type { Category, Story } from '../src/types.ts';
+import crypto from 'node:crypto';
+import { CATEGORIES, type Category, type Story } from '../src/types.ts';
 import type { RawFeedItem } from './feeds.ts';
 
-const TARGET_STORIES = 18;
-const VALID_CATEGORIES = new Set<Category>(['World', 'India', 'Tech']);
+const MAX_STORIES_PER_CATEGORY = 100;
+const GEMINI_BATCH_SIZE = 48; // 6 unsummarized stories per category across 8 categories
+const RETENTION_WINDOW_MS = 36 * 60 * 60 * 1000;
+const VALID_CATEGORIES = new Set<Category>(CATEGORIES);
 
-interface GeminiStorySelection {
+interface GeminiSummaryItem {
   id: string;
   category: Category;
   headlineHi: string;
@@ -18,15 +21,15 @@ const RESPONSE_SCHEMA = {
   items: {
     type: 'object',
     properties: {
-      id: { type: 'string', description: 'Exact id from the input feed list.' },
+      id: { type: 'string', description: 'Exact id from the input list.' },
       category: {
         type: 'string',
-        enum: ['World', 'India', 'Tech'],
-        description: 'Topic category for the story.',
+        enum: [...CATEGORIES],
+        description: 'Best matching news category.',
       },
       headlineHi: {
         type: 'string',
-        description: 'Faithful, concise Hindi translation of the headline in Devanagari script.',
+        description: 'Faithful concise Hindi headline in Devanagari script.',
       },
       summaryEn: {
         type: 'string',
@@ -50,24 +53,49 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
+function canonicalizeUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    for (const key of [...parsed.searchParams.keys()]) {
+      if (/^(utm_|at_|ref|fbclid|gclid|oc)/i.test(key)) {
+        parsed.searchParams.delete(key);
+      }
+    }
+    return parsed.toString().replace(/\/$/, '');
+  } catch {
+    return rawUrl.trim();
+  }
+}
+
 function normalizeTitleKey(title: string): string {
   return title
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, ' ')
-    .replace(/\b(the|a|an|of|to|in|on|for|and|with|at|by|from|as|is|are|be|that|this|over|after)\b/g, ' ')
+    .replace(/\b(the|a|an|of|to|in|on|for|and|with|at|by|from|as|is|are|be|that|this|over|after|says|new)\b/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
-function isNearDuplicate(a: string, b: string): boolean {
-  const tokensA = new Set(a.split(' ').filter((w) => w.length > 2));
-  const tokensB = new Set(b.split(' ').filter((w) => w.length > 2));
+function isNearDuplicate(tokensA: Set<string>, tokensB: Set<string>): boolean {
   if (tokensA.size === 0 || tokensB.size === 0) return false;
   let overlap = 0;
   for (const token of tokensA) {
     if (tokensB.has(token)) overlap += 1;
   }
-  return overlap / Math.min(tokensA.size, tokensB.size) >= 0.7;
+  return overlap / Math.min(tokensA.size, tokensB.size) >= 0.72;
+}
+
+function toTokenSet(title: string): Set<string> {
+  return new Set(
+    normalizeTitleKey(title)
+      .split(' ')
+      .filter((word) => word.length > 2),
+  );
+}
+
+function stableStoryId(url: string): string {
+  const hash = crypto.createHash('sha1').update(canonicalizeUrl(url)).digest('hex').slice(0, 14);
+  return `s-${hash}`;
 }
 
 function truncateTwoSentences(text: string, maxChars = 240): string {
@@ -79,90 +107,178 @@ function truncateTwoSentences(text: string, maxChars = 240): string {
   return candidate.slice(0, maxChars).replace(/\s+\S*$/, '').trim() + '…';
 }
 
-export function buildFallbackStories(rawItems: RawFeedItem[]): Story[] {
-  const deduped: RawFeedItem[] = [];
+export function mergeAndDeduplicateStories(
+  existingStories: Story[],
+  rawItems: RawFeedItem[],
+): Story[] {
+  const cutoffMs = Date.now() - RETENTION_WINDOW_MS;
   const seenUrls = new Set<string>();
-  const seenTitleKeys: string[] = [];
-
-  for (const item of rawItems) {
-    if (seenUrls.has(item.url)) continue;
-    const key = normalizeTitleKey(item.title);
-    if (!key) continue;
-    if (seenTitleKeys.some((existing) => isNearDuplicate(existing, key))) continue;
-    seenUrls.add(item.url);
-    seenTitleKeys.push(key);
-    deduped.push(item);
-  }
-
-  const buckets: Record<Category, RawFeedItem[]> = {
-    World: deduped.filter((i) => i.categoryHint === 'World'),
-    India: deduped.filter((i) => i.categoryHint === 'India'),
-    Tech: deduped.filter((i) => i.categoryHint === 'Tech'),
+  const seenTokensByCat: Record<Category, Set<string>[]> = {
+    World: [],
+    India: [],
+    Tech: [],
+    Business: [],
+    Science: [],
+    Sports: [],
+    Entertainment: [],
+    Health: [],
   };
 
-  const picked: RawFeedItem[] = [];
-  const order: Category[] = ['World', 'India', 'Tech'];
-  let idx = 0;
-  while (picked.length < TARGET_STORIES) {
+  // Convert new raw items into candidate stories (preserving existing AI summaries when URL matches).
+  const existingByUrl = new Map<string, Story>();
+  for (const st of existingStories) {
+    existingByUrl.set(canonicalizeUrl(st.url), st);
+  }
+
+  const combined: Story[] = [];
+
+  for (const item of rawItems) {
+    const canonUrl = canonicalizeUrl(item.url);
+    const prior = existingByUrl.get(canonUrl);
+    if (prior) {
+      combined.push(prior);
+    } else {
+      combined.push({
+        id: stableStoryId(item.url),
+        headline: item.title,
+        headlineHi: '',
+        summaryEn: truncateTwoSentences(item.description, 240),
+        summaryHi: '',
+        source: item.source,
+        url: item.url,
+        publishedAt: item.publishedAt,
+        category: item.categoryHint,
+        isAiSummarized: false,
+      });
+    }
+  }
+
+  for (const st of existingStories) {
+    const ms = Date.parse(st.publishedAt) || 0;
+    if (ms >= cutoffMs || ms === 0) {
+      combined.push(st);
+    }
+  }
+
+  // Sort newest first, preferring AI-summarized versions if timestamps tie.
+  combined.sort((a, b) => {
+    const msA = Date.parse(a.publishedAt) || 0;
+    const msB = Date.parse(b.publishedAt) || 0;
+    if (msB !== msA) return msB - msA;
+    return Number(Boolean(b.isAiSummarized)) - Number(Boolean(a.isAiSummarized));
+  });
+
+  const bucketCount: Record<Category, number> = {
+    World: 0,
+    India: 0,
+    Tech: 0,
+    Business: 0,
+    Science: 0,
+    Sports: 0,
+    Entertainment: 0,
+    Health: 0,
+  };
+
+  const result: Story[] = [];
+
+  for (const story of combined) {
+    const canonUrl = canonicalizeUrl(story.url);
+    if (seenUrls.has(canonUrl)) continue;
+    const cat: Category = VALID_CATEGORIES.has(story.category) ? story.category : 'World';
+    if (bucketCount[cat] >= MAX_STORIES_PER_CATEGORY) continue;
+
+    const tokens = toTokenSet(story.headline);
+    if (tokens.size >= 3 && seenTokensByCat[cat].some((existing) => isNearDuplicate(existing, tokens))) {
+      continue;
+    }
+
+    seenUrls.add(canonUrl);
+    if (tokens.size >= 3) {
+      seenTokensByCat[cat].push(tokens);
+    }
+    bucketCount[cat] += 1;
+    result.push({ ...story, category: cat });
+  }
+
+  return result;
+}
+
+function selectBatchForGemini(stories: Story[]): Story[] {
+  const byCategory: Record<Category, Story[]> = {
+    World: [],
+    India: [],
+    Tech: [],
+    Business: [],
+    Science: [],
+    Sports: [],
+    Entertainment: [],
+    Health: [],
+  };
+
+  for (const story of stories) {
+    if (!story.isAiSummarized) {
+      byCategory[story.category].push(story);
+    }
+  }
+
+  const picked: Story[] = [];
+  const pickedIds = new Set<string>();
+  let round = 0;
+
+  while (picked.length < GEMINI_BATCH_SIZE) {
     let added = false;
-    for (const cat of order) {
-      const candidate = buckets[cat][idx];
-      if (candidate) {
+    for (const cat of CATEGORIES) {
+      const candidate = byCategory[cat][round];
+      if (candidate && !pickedIds.has(candidate.id)) {
         picked.push(candidate);
+        pickedIds.add(candidate.id);
         added = true;
-        if (picked.length >= TARGET_STORIES) break;
+        if (picked.length >= GEMINI_BATCH_SIZE) break;
       }
     }
     if (!added) break;
-    idx += 1;
+    round += 1;
   }
 
-  return picked.map((item, i) => ({
-    id: `fallback-${i}-${Date.now().toString(36)}`,
-    headline: item.title,
-    headlineHi: item.title,
-    summaryEn: truncateTwoSentences(item.description, 240),
-    summaryHi: '',
-    source: item.source,
-    url: item.url,
-    publishedAt: item.publishedAt,
-    category: item.categoryHint,
-  }));
+  return picked;
 }
 
-export async function curateAndSummarizeWithGemini(rawItems: RawFeedItem[]): Promise<Story[] | null> {
+export async function enrichBatchWithGemini(stories: Story[]): Promise<{
+  stories: Story[];
+  isAiGenerated: boolean;
+}> {
+  const batch = selectBatchForGemini(stories);
+  if (batch.length === 0) {
+    return { stories, isAiGenerated: true };
+  }
+
   const ai = getGeminiClient();
   if (!ai) {
-    console.warn('[gemini] GEMINI_API_KEY is not configured; falling back.');
-    return null;
+    console.warn('[gemini] GEMINI_API_KEY is not configured; keeping deduplicated feed summaries.');
+    return { stories, isAiGenerated: false };
   }
-  if (rawItems.length === 0) return null;
 
-  const compactFeed = rawItems.map((item) => ({
-    id: item.id,
-    source: item.source,
-    hint: item.categoryHint,
-    title: item.title,
-    text: item.description.slice(0, 320),
+  const compactInput = batch.map((s) => ({
+    id: s.id,
+    source: s.source,
+    category: s.category,
+    title: s.headline,
+    text: s.summaryEn.slice(0, 260),
   }));
 
   const systemInstruction = [
     'You are the editor of Newsroom.',
-    'From the provided RSS feed items, remove duplicate stories covering the same event across sources.',
-    `Select exactly ${Math.min(TARGET_STORIES, rawItems.length)} distinct, highest-importance stories, aiming for balanced coverage of World, India, and Tech. Place the single most significant story first.`,
-    'Tag each selected story as exactly one of: World, India, Tech.',
-    'Write a crisp, neutral 2-line summary in English (summaryEn, max 2 short sentences) and natural Hindi in Devanagari (summaryHi, max 2 short sentences), plus a concise Hindi headline (headlineHi).',
-    'STRICT GROUNDING RULE: Use ONLY facts explicitly present in the provided title and text for that item. Do not add outside knowledge, background facts, speculation, or numbers not in the feed item. If an item only has a headline and empty text, write a faithful one-sentence restatement without inventing details.',
-    'Only return ids that appear verbatim in the input list.',
+    'For each provided news item, assign the single best category from: World, India, Tech, Business, Science, Sports, Entertainment, Health.',
+    'Write a crisp, factual 2-line summary in English (summaryEn, max 2 short sentences) and natural Hindi in Devanagari (summaryHi, max 2 short sentences), plus a concise Hindi headline (headlineHi).',
+    'STRICT GROUNDING RULE: Use ONLY facts explicitly stated in the provided title and text. Do not invent numbers, quotes, causes, or outside facts. If text is empty, write a concise faithful restatement of the headline.',
+    'Return one entry per input id using the exact id provided.',
   ].join('\n');
-
-  const input = JSON.stringify(compactFeed);
 
   try {
     const interaction = await ai.interactions.create({
       model: 'gemini-helium',
       system_instruction: systemInstruction,
-      input,
+      input: JSON.stringify(compactInput),
       store: false,
       generation_config: {
         thinking_level: 'low',
@@ -177,58 +293,49 @@ export async function curateAndSummarizeWithGemini(rawItems: RawFeedItem[]): Pro
     const jsonText = interaction.output_text?.trim();
     if (!jsonText) {
       console.warn('[gemini] Empty output_text returned.');
-      return null;
+      return { stories, isAiGenerated: false };
     }
 
     const parsed = JSON.parse(jsonText) as unknown;
     if (!Array.isArray(parsed)) {
-      console.warn('[gemini] Response JSON was not an array.');
-      return null;
+      console.warn('[gemini] Output JSON was not an array.');
+      return { stories, isAiGenerated: false };
     }
 
-    const byId = new Map<string, RawFeedItem>(rawItems.map((item) => [item.id, item]));
-    const usedIds = new Set<string>();
-    const stories: Story[] = [];
-    const stamp = Date.now().toString(36);
-
-    for (const rawEntry of parsed) {
-      if (!rawEntry || typeof rawEntry !== 'object') continue;
-      const entry = rawEntry as Partial<GeminiStorySelection>;
-      if (typeof entry.id !== 'string') continue;
-      const original = byId.get(entry.id);
-      if (!original || usedIds.has(original.id)) continue;
-
-      const category: Category =
-        entry.category && VALID_CATEGORIES.has(entry.category)
-          ? entry.category
-          : original.categoryHint;
-
-      usedIds.add(original.id);
-      stories.push({
-        id: `n-${stamp}-${stories.length}`,
-        headline: original.title,
-        headlineHi: typeof entry.headlineHi === 'string' && entry.headlineHi.trim()
-          ? entry.headlineHi.trim()
-          : original.title,
-        summaryEn: typeof entry.summaryEn === 'string' ? entry.summaryEn.trim() : '',
-        summaryHi: typeof entry.summaryHi === 'string' ? entry.summaryHi.trim() : '',
-        source: original.source,
-        url: original.url,
-        publishedAt: original.publishedAt,
-        category,
+    const updates = new Map<string, GeminiSummaryItem>();
+    for (const entry of parsed) {
+      if (!entry || typeof entry !== 'object') continue;
+      const item = entry as Partial<GeminiSummaryItem>;
+      if (typeof item.id !== 'string') continue;
+      updates.set(item.id, {
+        id: item.id,
+        category: item.category && VALID_CATEGORIES.has(item.category) ? item.category : 'World',
+        headlineHi: typeof item.headlineHi === 'string' ? item.headlineHi.trim() : '',
+        summaryEn: typeof item.summaryEn === 'string' ? item.summaryEn.trim() : '',
+        summaryHi: typeof item.summaryHi === 'string' ? item.summaryHi.trim() : '',
       });
-
-      if (stories.length >= TARGET_STORIES) break;
     }
 
-    if (stories.length === 0) {
-      console.warn('[gemini] No valid stories matched input IDs.');
-      return null;
+    if (updates.size === 0) {
+      return { stories, isAiGenerated: false };
     }
 
-    return stories;
+    const enriched = stories.map((story) => {
+      const update = updates.get(story.id);
+      if (!update) return story;
+      return {
+        ...story,
+        category: VALID_CATEGORIES.has(update.category) ? update.category : story.category,
+        headlineHi: update.headlineHi || story.headlineHi,
+        summaryEn: update.summaryEn || story.summaryEn,
+        summaryHi: update.summaryHi || story.summaryHi,
+        isAiSummarized: true,
+      };
+    });
+
+    return { stories: enriched, isAiGenerated: true };
   } catch (error) {
-    console.warn('[gemini] Summarization failed:', error instanceof Error ? error.message : String(error));
-    return null;
+    console.warn('[gemini] Batch summarization failed:', error instanceof Error ? error.message : String(error));
+    return { stories, isAiGenerated: false };
   }
 }
