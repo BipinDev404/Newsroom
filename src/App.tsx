@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { doc, getDoc } from 'firebase/firestore';
 import { Bookmark, Headphones, Languages, Search, ThumbsDown, ThumbsUp, X } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from './firebase';
@@ -12,10 +12,13 @@ import { ArticleDetail } from './components/ArticleDetail';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import {
   buildPreferenceProfile,
+  loadKeywords,
   loadReads,
   loadSavedStories,
   loadSignals,
   loadVotes,
+  normalizeKeyword,
+  saveKeywords,
   saveReads,
   saveSavedStories,
   saveSignals,
@@ -77,10 +80,16 @@ const LABELS = {
     emptySaved: 'No saved stories yet.',
     emptyLiked: 'No liked stories yet.',
     emptyDisliked: 'No disliked stories yet.',
+    emptyKeywords: 'No keywords yet. Add a topic to see matching news at the top.',
+    keywordPlaceholder: 'Add keyword or topic',
+    addKeyword: 'Add',
+    removeKeyword: 'Remove',
+    keywordsHint: 'Stories matching these keywords appear first across all categories.',
     activityTabs: {
       saved: 'Saved',
       liked: 'Liked',
       disliked: 'Disliked',
+      keywords: 'Keywords',
     },
     loadMore: 'Load more',
     switchLang: 'Switch to Hindi',
@@ -134,10 +143,16 @@ const LABELS = {
     emptySaved: 'अभी कोई समाचार सहेजा नहीं गया है।',
     emptyLiked: 'अभी कोई समाचार पसंद नहीं किया गया है।',
     emptyDisliked: 'अभी कोई समाचार नापसंद नहीं किया गया है।',
+    emptyKeywords: 'अभी कोई कीवर्ड नहीं है। संबंधित समाचार सबसे ऊपर देखने के लिए कोई विषय जोड़ें।',
+    keywordPlaceholder: 'कीवर्ड या विषय जोड़ें',
+    addKeyword: 'जोड़ें',
+    removeKeyword: 'हटाएं',
+    keywordsHint: 'इन कीवर्ड से मेल खाने वाले समाचार सभी श्रेणियों में सबसे ऊपर दिखेंगे।',
     activityTabs: {
       saved: 'सहेजे गए',
       liked: 'पसंद',
       disliked: 'नापसंद',
+      keywords: 'कीवर्ड',
     },
     loadMore: 'और दिखाएं',
     switchLang: 'Switch to English',
@@ -449,8 +464,10 @@ function NewsroomApp() {
   const [savedStories, setSavedStories] = useState<StorySnapshot[]>(() => loadSavedStories());
   const [signals, setSignals] = useState<Record<string, SignalRecord>>(() => loadSignals());
   const [reads, setReads] = useState<Record<string, ReadSignalRecord>>(() => loadReads());
+  const [keywords, setKeywords] = useState<string[]>(() => loadKeywords());
+  const [keywordInput, setKeywordInput] = useState('');
   const [selectedStoryId, setSelectedStoryId] = useState<string | null>(null);
-  const [activityFilter, setActivityFilter] = useState<'saved' | 'liked' | 'disliked'>('saved');
+  const [activityFilter, setActivityFilter] = useState<'saved' | 'liked' | 'disliked' | 'keywords'>('saved');
   const [orderedIds, setOrderedIds] = useState<string[]>([]);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -466,6 +483,7 @@ function NewsroomApp() {
   const savedStoriesRef = useRef<StorySnapshot[]>(savedStories);
   const signalsRef = useRef<Record<string, SignalRecord>>(signals);
   const readsRef = useRef<Record<string, ReadSignalRecord>>(reads);
+  const keywordsRef = useRef<string[]>(keywords);
   const storiesFingerprintRef = useRef<string>('');
   const listenQueueRef = useRef<Story[]>([]);
 
@@ -474,6 +492,7 @@ function NewsroomApp() {
   savedStoriesRef.current = savedStories;
   signalsRef.current = signals;
   readsRef.current = reads;
+  keywordsRef.current = keywords;
 
   const copy = LABELS[lang];
   const savedIds = useMemo(() => new Set(savedStories.map((s) => s.id)), [savedStories]);
@@ -664,6 +683,42 @@ function NewsroomApp() {
     recordReadIntent(story, 'original');
   };
 
+  const handleAddKeyword = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const parts = keywordInput
+      .split(',')
+      .map((part) => normalizeKeyword(part))
+      .filter(Boolean);
+    if (parts.length === 0) return;
+
+    setKeywords((prev) => {
+      const seen = new Set(prev.map((k) => k.toLowerCase()));
+      const additions: string[] = [];
+      for (const part of parts) {
+        const lower = part.toLowerCase();
+        if (seen.has(lower)) continue;
+        seen.add(lower);
+        additions.push(part);
+      }
+      if (additions.length === 0) return prev;
+      const next = [...additions, ...prev].slice(0, 50);
+      keywordsRef.current = next;
+      saveKeywords(next);
+      return next;
+    });
+    setKeywordInput('');
+  };
+
+  const handleRemoveKeyword = (target: string) => {
+    const targetLower = target.toLowerCase();
+    setKeywords((prev) => {
+      const next = prev.filter((k) => k.toLowerCase() !== targetLower);
+      keywordsRef.current = next;
+      saveKeywords(next);
+      return next;
+    });
+  };
+
   const rerankTailAfterStory = (
     clickedStoryId: string,
     nextVotes: VotesMap,
@@ -679,6 +734,7 @@ function NewsroomApp() {
       nextSignals,
       storiesById,
       nextReads,
+      keywordsRef.current,
     );
 
     setOrderedIds((prevIds) => {
@@ -977,6 +1033,7 @@ function NewsroomApp() {
       activeSignals,
       storiesById,
       readsRef.current,
+      keywordsRef.current,
     );
     const base = applyHideDisliked ? list.filter((s) => activeVotes[s.id] !== 'dislike') : list;
     const scored = base.map((story) => ({
@@ -996,11 +1053,17 @@ function NewsroomApp() {
     return eligible.map((entry) => entry.story);
   };
 
-  // Recompute full display order ONLY on initial load, tab change, search change, or new feed edition.
+  // Recompute full display order ONLY on initial load, tab change, search change, keyword change, or new feed edition.
   // Never re-sort already-visible stories in place when voting or saving!
-  const editionKey = `${tab}|${activityFilter}|${query.trim().toLowerCase()}|${stories.length}|${stories[0]?.id ?? ''}`;
+  const followedKeywordsKey = keywords.map((k) => k.toLowerCase()).join('|');
+  const editionKey = `${tab}|${activityFilter}|${query.trim().toLowerCase()}|${followedKeywordsKey}|${stories.length}|${stories[0]?.id ?? ''}`;
   useEffect(() => {
     if (tab === 'Saved') {
+      if (activityFilter === 'keywords') {
+        setOrderedIds([]);
+        storiesFingerprintRef.current = editionKey;
+        return;
+      }
       const normalizedQuery = query.trim().toLowerCase();
       let sourceList: Story[] = [];
 
@@ -1513,9 +1576,9 @@ function NewsroomApp() {
                 <div
                   role="tablist"
                   aria-label={copy.tabs.Saved}
-                  className="flex items-center gap-6 border-b border-neutral-200 dark:border-neutral-800"
+                  className="flex items-center gap-6 overflow-x-auto border-b border-neutral-200 dark:border-neutral-800 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
                 >
-                  {(['saved', 'liked', 'disliked'] as const).map((key) => {
+                  {(['saved', 'liked', 'disliked', 'keywords'] as const).map((key) => {
                     const active = activityFilter === key;
                     return (
                       <button
@@ -1526,8 +1589,8 @@ function NewsroomApp() {
                         onClick={() => setActivityFilter(key)}
                         className={
                           active
-                            ? 'border-b-2 border-neutral-950 py-3 text-sm font-semibold text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:border-neutral-50 dark:text-neutral-50 dark:focus-visible:outline-blue-400'
-                            : 'border-b-2 border-transparent py-3 text-sm text-neutral-500 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400'
+                            ? 'shrink-0 whitespace-nowrap border-b-2 border-neutral-950 py-3 text-sm font-semibold text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:border-neutral-50 dark:text-neutral-50 dark:focus-visible:outline-blue-400'
+                            : 'shrink-0 whitespace-nowrap border-b-2 border-transparent py-3 text-sm text-neutral-500 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400'
                         }
                       >
                         {copy.activityTabs[key]}
@@ -1537,7 +1600,60 @@ function NewsroomApp() {
                 </div>
               )}
 
-              {visibleStories.length === 0 ? (
+              {tab === 'Saved' && activityFilter === 'keywords' ? (
+                <section className="py-6 sm:py-8">
+                  <form onSubmit={handleAddKeyword} className="flex items-center gap-2.5">
+                    <input
+                      type="text"
+                      value={keywordInput}
+                      onChange={(e) => setKeywordInput(e.target.value)}
+                      placeholder={copy.keywordPlaceholder}
+                      aria-label={copy.keywordPlaceholder}
+                      maxLength={120}
+                      className="min-w-0 flex-1 border border-neutral-300 bg-transparent px-3.5 py-2.5 text-sm text-neutral-950 placeholder:text-neutral-400 focus:border-blue-700 focus:outline-none dark:border-neutral-700 dark:text-neutral-50 dark:placeholder:text-neutral-500 dark:focus:border-blue-400"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!keywordInput.trim()}
+                      className="shrink-0 bg-blue-700 px-5 py-2.5 text-sm font-medium text-white hover:bg-blue-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 disabled:opacity-40 dark:bg-blue-500 dark:text-neutral-950 dark:hover:bg-blue-400 dark:focus-visible:outline-blue-400"
+                    >
+                      {copy.addKeyword}
+                    </button>
+                  </form>
+
+                  <p className="mt-3 text-xs text-neutral-500 dark:text-neutral-400">
+                    {copy.keywordsHint}
+                  </p>
+
+                  {keywords.length === 0 ? (
+                    <p className="py-12 text-sm text-neutral-500 dark:text-neutral-400">
+                      {copy.emptyKeywords}
+                    </p>
+                  ) : (
+                    <ul className="mt-5 divide-y divide-neutral-200 border-t border-neutral-200 dark:divide-neutral-800 dark:border-neutral-800">
+                      {keywords.map((kw) => (
+                        <li
+                          key={kw.toLowerCase()}
+                          className="flex items-center justify-between gap-4 py-3.5"
+                        >
+                          <span className="min-w-0 break-words text-sm font-medium text-neutral-950 dark:text-neutral-50">
+                            {kw}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveKeyword(kw)}
+                            aria-label={`${copy.removeKeyword} ${kw}`}
+                            title={copy.removeKeyword}
+                            className="shrink-0 p-1 text-neutral-400 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-500 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400"
+                          >
+                            <X size={16} strokeWidth={1.75} />
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
+              ) : visibleStories.length === 0 ? (
                 <p className="py-16 text-sm text-neutral-500 dark:text-neutral-400">
                   {tab === 'Saved'
                     ? activityFilter === 'saved'

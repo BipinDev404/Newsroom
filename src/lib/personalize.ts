@@ -20,6 +20,7 @@ const VOTES_KEY = 'newsroom-votes';
 const SAVED_KEY = 'newsroom-saved';
 const SIGNALS_KEY = 'newsroom-signals';
 const READS_KEY = 'newsroom-reads';
+const KEYWORDS_KEY = 'newsroom-keywords';
 
 export type ReadIntent = 'read' | 'original';
 
@@ -276,8 +277,72 @@ export function saveReads(reads: Record<string, ReadSignalRecord>): void {
   }
 }
 
+export function normalizeKeyword(raw: string): string {
+  return raw.replace(/\s+/g, ' ').trim().slice(0, 48);
+}
+
+export function loadKeywords(): string[] {
+  try {
+    const raw = window.localStorage.getItem(KEYWORDS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of parsed) {
+      if (typeof item !== 'string') continue;
+      const clean = normalizeKeyword(item);
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(clean);
+      if (out.length >= 50) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function saveKeywords(keywords: string[]): void {
+  try {
+    window.localStorage.setItem(KEYWORDS_KEY, JSON.stringify(keywords.slice(0, 50)));
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesFollowedKeyword(text: string, keywordLower: string, keywordStem: string): boolean {
+  if (!text || !keywordLower) return false;
+  const hay = text.toLowerCase();
+
+  // For non-ASCII scripts (e.g. Hindi Devanagari), use direct substring match.
+  const isAscii = /^[a-z0-9\s.'-]+$/.test(keywordLower);
+  if (!isAscii) {
+    return hay.includes(keywordLower);
+  }
+
+  // Boundary-aware match avoids short keywords like "ai" matching "said" or "rain".
+  const pattern = new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(keywordLower)}(?:$|[^a-z0-9])`, 'i');
+  if (pattern.test(hay)) return true;
+
+  // Light stem match for single-word keywords >= 4 chars (e.g. "rocket" ↔ "rockets").
+  if (!keywordLower.includes(' ') && keywordStem.length >= 4) {
+    const stemPattern = new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(keywordStem)}[a-z]{0,4}(?:$|[^a-z0-9])`, 'i');
+    if (stemPattern.test(hay)) return true;
+  }
+
+  return false;
+}
+
 export interface PreferenceProfile {
   hasSignals: boolean;
+  followedKeywords: string[];
   sourceWeights: Record<string, number>;
   keywordWeights: Record<string, number>;
   entityWeights: Record<string, number>;
@@ -290,6 +355,7 @@ export function buildPreferenceProfile(
   signals: Record<string, SignalRecord>,
   storiesById: Map<string, Story>,
   reads: Record<string, ReadSignalRecord> = {},
+  followedKeywords: string[] = [],
 ): PreferenceProfile {
   const sourceWeights: Record<string, number> = {};
   const keywordWeights: Record<string, number> = {};
@@ -344,8 +410,13 @@ export function buildPreferenceProfile(
     applySignal(read, mult);
   }
 
+  const cleanedKeywords = followedKeywords
+    .map((k) => normalizeKeyword(k).toLowerCase())
+    .filter(Boolean);
+
   return {
-    hasSignals: signalCount > 0,
+    hasSignals: signalCount > 0 || cleanedKeywords.length > 0,
+    followedKeywords: cleanedKeywords,
     sourceWeights,
     keywordWeights,
     entityWeights,
@@ -401,5 +472,24 @@ export function scoreStory(
   const srcRaw = profile.sourceWeights[f.sourceKey] ?? 0;
   const srcScore = Math.max(-5, Math.min(5, srcRaw * 0.7));
 
-  return recencyBoost + kwScore + entScore + bgScore + srcScore;
+  // Explicit user-followed keywords always float matching stories to the top across all categories.
+  let followBoost = 0;
+  if (profile.followedKeywords.length > 0) {
+    const headlineHay = `${story.headline} ${story.headlineHi}`;
+    const bodyHay = `${story.summaryEn} ${story.summaryHi} ${story.source}`;
+    for (const kw of profile.followedKeywords) {
+      const stem = stemToken(kw);
+      if (matchesFollowedKeyword(headlineHay, kw, stem)) {
+        followBoost += 45;
+      } else if (matchesFollowedKeyword(bodyHay, kw, stem)) {
+        followBoost += 26;
+      }
+    }
+    followBoost = Math.min(140, followBoost);
+  }
+
+  // Soft negative preferences shouldn't bury a story that matches a user-followed keyword.
+  const combinedBase = followBoost > 0 ? Math.max(0, kwScore + entScore + bgScore + srcScore) : kwScore + entScore + bgScore + srcScore;
+
+  return recencyBoost + combinedBase + followBoost;
 }
