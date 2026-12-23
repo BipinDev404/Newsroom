@@ -39,6 +39,11 @@ export interface SignalRecord {
   headline: string;
   summaryEn: string;
   weight: number;
+  url?: string;
+  publishedAt?: string;
+  headlineHi?: string;
+  summaryHi?: string;
+  updatedAt?: number;
 }
 
 const STOPWORDS = new Set([

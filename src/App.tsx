@@ -75,6 +75,13 @@ const LABELS = {
     retry: 'Try again',
     empty: 'No matching stories.',
     emptySaved: 'No saved stories yet.',
+    emptyLiked: 'No liked stories yet.',
+    emptyDisliked: 'No disliked stories yet.',
+    activityTabs: {
+      saved: 'Saved',
+      liked: 'Liked',
+      disliked: 'Disliked',
+    },
     loadMore: 'Load more',
     switchLang: 'Switch to Hindi',
     translateStory: 'Translate to Hindi',
@@ -92,7 +99,7 @@ const LABELS = {
       Sports: 'Sports',
       Entertainment: 'Entertainment',
       Health: 'Health',
-      Saved: 'Saved',
+      Saved: 'Activity',
     } as Record<ExtendedTab, string>,
     categories: {
       World: 'World',
@@ -125,6 +132,13 @@ const LABELS = {
     retry: 'पुनः प्रयास करें',
     empty: 'कोई मेल खाने वाला समाचार नहीं मिला।',
     emptySaved: 'अभी कोई समाचार सहेजा नहीं गया है।',
+    emptyLiked: 'अभी कोई समाचार पसंद नहीं किया गया है।',
+    emptyDisliked: 'अभी कोई समाचार नापसंद नहीं किया गया है।',
+    activityTabs: {
+      saved: 'सहेजे गए',
+      liked: 'पसंद',
+      disliked: 'नापसंद',
+    },
     loadMore: 'और दिखाएं',
     switchLang: 'Switch to English',
     translateStory: 'हिंदी में अनुवाद करें',
@@ -142,7 +156,7 @@ const LABELS = {
       Sports: 'खेल',
       Entertainment: 'मनोरंजन',
       Health: 'स्वास्थ्य',
-      Saved: 'सहेजे गए',
+      Saved: 'गतिविधि',
     } as Record<ExtendedTab, string>,
     categories: {
       World: 'विश्व',
@@ -436,6 +450,7 @@ function NewsroomApp() {
   const [signals, setSignals] = useState<Record<string, SignalRecord>>(() => loadSignals());
   const [reads, setReads] = useState<Record<string, ReadSignalRecord>>(() => loadReads());
   const [selectedStoryId, setSelectedStoryId] = useState<string | null>(null);
+  const [activityFilter, setActivityFilter] = useState<'saved' | 'liked' | 'disliked'>('saved');
   const [orderedIds, setOrderedIds] = useState<string[]>([]);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -722,6 +737,11 @@ function NewsroomApp() {
         headline: story.headline,
         summaryEn: story.summaryEn,
         weight: 1,
+        url: story.url,
+        publishedAt: story.publishedAt,
+        headlineHi: story.headlineHi,
+        summaryHi: story.summaryHi,
+        updatedAt: Date.now(),
       };
       sendSignalToFirestore(story.category, 'like');
     }
@@ -754,6 +774,11 @@ function NewsroomApp() {
         headline: story.headline,
         summaryEn: story.summaryEn,
         weight: -1,
+        url: story.url,
+        publishedAt: story.publishedAt,
+        headlineHi: story.headlineHi,
+        summaryHi: story.summaryHi,
+        updatedAt: Date.now(),
       };
       sendSignalToFirestore(story.category, 'dislike');
     }
@@ -973,23 +998,56 @@ function NewsroomApp() {
 
   // Recompute full display order ONLY on initial load, tab change, search change, or new feed edition.
   // Never re-sort already-visible stories in place when voting or saving!
-  const editionKey = `${tab}|${query.trim().toLowerCase()}|${stories.length}|${stories[0]?.id ?? ''}`;
+  const editionKey = `${tab}|${activityFilter}|${query.trim().toLowerCase()}|${stories.length}|${stories[0]?.id ?? ''}`;
   useEffect(() => {
     if (tab === 'Saved') {
       const normalizedQuery = query.trim().toLowerCase();
-      const savedList = savedStoriesRef.current.map((snap) => ({
-        id: snap.id,
-        headline: snap.headline,
-        headlineHi: snap.headlineHi,
-        summaryEn: snap.summaryEn,
-        summaryHi: snap.summaryHi,
-        source: snap.source,
-        url: snap.url,
-        publishedAt: snap.publishedAt,
-        category: snap.category,
-      }));
+      let sourceList: Story[] = [];
+
+      if (activityFilter === 'saved') {
+        sourceList = savedStoriesRef.current.map((snap) => ({
+          id: snap.id,
+          headline: snap.headline,
+          headlineHi: snap.headlineHi,
+          summaryEn: snap.summaryEn,
+          summaryHi: snap.summaryHi,
+          source: snap.source,
+          url: snap.url,
+          publishedAt: snap.publishedAt,
+          category: snap.category,
+        }));
+      } else {
+        const targetVote = activityFilter === 'liked' ? 'like' : 'dislike';
+        const matchedEntries = Object.entries(votesRef.current).filter(([, v]) => v === targetVote);
+        const built: { story: Story; at: number }[] = [];
+        for (const [id] of matchedEntries) {
+          const live = storiesById.get(id) ?? savedById.get(id);
+          const sig = signalsRef.current[id];
+          if (live) {
+            built.push({ story: live, at: sig?.updatedAt ?? (Date.parse(live.publishedAt) || 0) });
+          } else if (sig) {
+            built.push({
+              story: {
+                id: sig.id,
+                headline: sig.headline,
+                headlineHi: sig.headlineHi ?? '',
+                summaryEn: sig.summaryEn,
+                summaryHi: sig.summaryHi ?? '',
+                source: sig.source,
+                url: sig.url ?? '',
+                publishedAt: sig.publishedAt ?? '',
+                category: sig.category,
+              },
+              at: sig.updatedAt ?? 0,
+            });
+          }
+        }
+        built.sort((a, b) => b.at - a.at);
+        sourceList = built.map((entry) => entry.story);
+      }
+
       const matched = normalizedQuery
-        ? savedList.filter(
+        ? sourceList.filter(
             (story) =>
               story.headline.toLowerCase().includes(normalizedQuery) ||
               story.headlineHi.toLowerCase().includes(normalizedQuery) ||
@@ -999,7 +1057,7 @@ function NewsroomApp() {
               story.category.toLowerCase().includes(normalizedQuery) ||
               LABELS.hi.categories[story.category].toLowerCase().includes(normalizedQuery),
           )
-        : savedList;
+        : sourceList;
       setOrderedIds(matched.map((s) => s.id));
       storiesFingerprintRef.current = editionKey;
       return;
@@ -1034,16 +1092,45 @@ function NewsroomApp() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editionKey]);
 
+  const activityById = useMemo(() => {
+    const map = new Map<string, Story>();
+    for (const sig of Object.values(signals)) {
+      map.set(sig.id, {
+        id: sig.id,
+        headline: sig.headline,
+        headlineHi: sig.headlineHi ?? '',
+        summaryEn: sig.summaryEn,
+        summaryHi: sig.summaryHi ?? '',
+        source: sig.source,
+        url: sig.url ?? '',
+        publishedAt: sig.publishedAt ?? '',
+        category: sig.category,
+      });
+    }
+    for (const [id, st] of savedById) {
+      map.set(id, st);
+    }
+    for (const [id, st] of storiesById) {
+      map.set(id, st);
+    }
+    return map;
+  }, [signals, savedById, storiesById]);
+
   const filteredStories = useMemo(() => {
     if (tab === 'Saved') {
       return orderedIds
-        .map((id) => savedById.get(id))
-        .filter((s): s is Story => Boolean(s));
+        .map((id) => activityById.get(id))
+        .filter((s): s is Story => {
+          if (!s) return false;
+          if (activityFilter === 'saved') return savedIds.has(s.id);
+          if (activityFilter === 'liked') return votes[s.id] === 'like';
+          return votes[s.id] === 'dislike';
+        });
     }
     return orderedIds
       .map((id) => storiesById.get(id))
       .filter((s): s is Story => Boolean(s));
-  }, [orderedIds, tab, storiesById, savedById]);
+  }, [orderedIds, tab, activityFilter, activityById, savedIds, votes, storiesById]);
 
   const listenQueue = useMemo(() => {
     if (!listenCategory) {
@@ -1347,38 +1434,40 @@ function NewsroomApp() {
             }}
           />
 
-          <nav
-            aria-label={lang === 'hi' ? 'श्रेणियाँ' : 'Categories'}
-            className="no-scrollbar flex items-center gap-6 overflow-x-auto border-b border-neutral-200 dark:border-neutral-800"
-          >
-            {TABS.map((item) => {
-              const active = tab === item;
-              return (
-                <button
-                  key={item}
-                  type="button"
-                  onClick={() => {
-                    setTab(item);
-                    if (selectedStoryId) setSelectedStoryId(null);
-                  }}
-                  aria-current={active ? 'page' : undefined}
-                  className={
-                    active
-                      ? 'border-b-2 border-blue-700 py-3.5 text-sm font-semibold whitespace-nowrap shrink-0 text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:border-blue-400 dark:text-neutral-50 dark:focus-visible:outline-blue-400'
-                      : 'border-b-2 border-transparent py-3.5 text-sm font-normal whitespace-nowrap shrink-0 text-neutral-500 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400'
-                  }
-                >
-                  {copy.tabs[item]}
-                </button>
-              );
-            })}
-          </nav>
+          {!selectedStoryId && (
+            <nav
+              aria-label={lang === 'hi' ? 'श्रेणियाँ' : 'Categories'}
+              className="no-scrollbar flex items-center gap-6 overflow-x-auto border-b border-neutral-200 dark:border-neutral-800"
+            >
+              {TABS.map((item) => {
+                const active = tab === item;
+                return (
+                  <button
+                    key={item}
+                    type="button"
+                    onClick={() => {
+                      setTab(item);
+                      if (selectedStoryId) setSelectedStoryId(null);
+                    }}
+                    aria-current={active ? 'page' : undefined}
+                    className={
+                      active
+                        ? 'border-b-2 border-blue-700 py-3.5 text-sm font-semibold whitespace-nowrap shrink-0 text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:border-blue-400 dark:text-neutral-50 dark:focus-visible:outline-blue-400'
+                        : 'border-b-2 border-transparent py-3.5 text-sm font-normal whitespace-nowrap shrink-0 text-neutral-500 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400'
+                    }
+                  >
+                    {copy.tabs[item]}
+                  </button>
+                );
+              })}
+            </nav>
+          )}
         </div>
 
         <main>
-          {selectedStoryId && (storiesById.get(selectedStoryId) ?? savedById.get(selectedStoryId)) ? (
+          {selectedStoryId && activityById.get(selectedStoryId) ? (
             (() => {
-              const activeStory = (storiesById.get(selectedStoryId) ?? savedById.get(selectedStoryId))!;
+              const activeStory = activityById.get(selectedStoryId)!;
               return (
                 <ArticleDetail
                   story={activeStory}
@@ -1418,12 +1507,48 @@ function NewsroomApp() {
                 {copy.retry}
               </button>
             </div>
-          ) : visibleStories.length === 0 ? (
-            <p className="py-16 text-sm text-neutral-500 dark:text-neutral-400">
-              {tab === 'Saved' ? copy.emptySaved : copy.empty}
-            </p>
           ) : (
             <>
+              {tab === 'Saved' && (
+                <div
+                  role="tablist"
+                  aria-label={copy.tabs.Saved}
+                  className="flex items-center gap-6 border-b border-neutral-200 dark:border-neutral-800"
+                >
+                  {(['saved', 'liked', 'disliked'] as const).map((key) => {
+                    const active = activityFilter === key;
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => setActivityFilter(key)}
+                        className={
+                          active
+                            ? 'border-b-2 border-neutral-950 py-3 text-sm font-semibold text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:border-neutral-50 dark:text-neutral-50 dark:focus-visible:outline-blue-400'
+                            : 'border-b-2 border-transparent py-3 text-sm text-neutral-500 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400'
+                        }
+                      >
+                        {copy.activityTabs[key]}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {visibleStories.length === 0 ? (
+                <p className="py-16 text-sm text-neutral-500 dark:text-neutral-400">
+                  {tab === 'Saved'
+                    ? activityFilter === 'saved'
+                      ? copy.emptySaved
+                      : activityFilter === 'liked'
+                        ? copy.emptyLiked
+                        : copy.emptyDisliked
+                    : copy.empty}
+                </p>
+              ) : (
+                <>
               <div className="divide-y divide-neutral-200 dark:divide-neutral-800">
                 {visibleStories.map((story) => (
                   <StoryBlock
@@ -1460,6 +1585,8 @@ function NewsroomApp() {
                     <Spinner size="md" label={copy.loadMore} />
                   </button>
                 </div>
+              )}
+                </>
               )}
             </>
           )}

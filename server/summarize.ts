@@ -461,23 +461,122 @@ async function translateSingleChunk(
   return {};
 }
 
+const DEVANAGARI_RE = /\p{Script=Devanagari}/u;
+
+function hasDevanagari(text: string): boolean {
+  return DEVANAGARI_RE.test(text);
+}
+
+async function googleTranslateToHindi(text: string): Promise<string> {
+  const input = text.trim().slice(0, 1200);
+  if (!input) return '';
+  if (hasDevanagari(input) && !/[a-zA-Z]{4,}/.test(input)) {
+    return input;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 6000);
+  try {
+    const params = new URLSearchParams({
+      client: 'gtx',
+      sl: 'en',
+      tl: 'hi',
+      dt: 't',
+      q: input,
+    });
+    const res = await fetch(`https://translate.googleapis.com/translate_a/single?${params.toString()}`, {
+      method: 'GET',
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) return '';
+    const data = (await res.json()) as unknown;
+    if (!Array.isArray(data) || !Array.isArray(data[0])) return '';
+    const parts: string[] = [];
+    for (const seg of data[0]) {
+      if (Array.isArray(seg) && typeof seg[0] === 'string') {
+        parts.push(seg[0]);
+      }
+    }
+    return parts.join('').replace(/\s+/g, ' ').trim();
+  } catch {
+    return '';
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const run = async () => {
+    while (cursor < items.length) {
+      const idx = cursor;
+      cursor += 1;
+      results[idx] = await worker(items[idx], idx);
+    }
+  };
+  const workers = Array.from({ length: Math.min(limit, items.length) }, () => run());
+  await Promise.all(workers);
+  return results;
+}
+
 export async function translateStoriesToHindi(
   stories: Story[],
 ): Promise<Record<string, { headlineHi: string; summaryHi: string }>> {
-  const ai = getGeminiClient();
-  if (!ai || stories.length === 0) return {};
-
-  const CHUNK_SIZE = 10;
-  const chunks: Story[][] = [];
-  for (let i = 0; i < stories.length; i += CHUNK_SIZE) {
-    chunks.push(stories.slice(i, i + CHUNK_SIZE));
-  }
+  if (stories.length === 0) return {};
 
   const output: Record<string, { headlineHi: string; summaryHi: string }> = {};
-  const results = await Promise.all(chunks.map((chunk) => translateSingleChunk(ai, chunk)));
-  for (const res of results) {
-    Object.assign(output, res);
+
+  // Step 1: Try Gemini first for natural editorial phrasing when configured.
+  const ai = getGeminiClient();
+  if (ai) {
+    const CHUNK_SIZE = 10;
+    const chunks: Story[][] = [];
+    for (let i = 0; i < stories.length; i += CHUNK_SIZE) {
+      chunks.push(stories.slice(i, i + CHUNK_SIZE));
+    }
+    const results = await Promise.all(chunks.map((chunk) => translateSingleChunk(ai, chunk)));
+    for (const res of results) {
+      for (const [id, val] of Object.entries(res)) {
+        if (val.headlineHi && hasDevanagari(val.headlineHi)) {
+          output[id] = val;
+        }
+      }
+    }
   }
+
+  // Step 2: Guarantee coverage using Google Translate for any missing/non-Devanagari stories.
+  const needsFallback = stories.filter((story) => {
+    const got = output[story.id];
+    if (!got || !got.headlineHi || !hasDevanagari(got.headlineHi)) return true;
+    if (story.summaryEn.trim() && (!got.summaryHi || !hasDevanagari(got.summaryHi))) return true;
+    return false;
+  });
+
+  if (needsFallback.length > 0) {
+    await mapWithConcurrency(needsFallback, 4, async (story) => {
+      const existing = output[story.id];
+      const headlineHi =
+        existing?.headlineHi && hasDevanagari(existing.headlineHi)
+          ? existing.headlineHi
+          : (await googleTranslateToHindi(story.headline)) || existing?.headlineHi || '';
+
+      let summaryHi = existing?.summaryHi ?? '';
+      if (story.summaryEn.trim() && (!summaryHi || !hasDevanagari(summaryHi))) {
+        summaryHi = (await googleTranslateToHindi(story.summaryEn.slice(0, 320))) || summaryHi;
+      }
+
+      if (headlineHi) {
+        output[story.id] = { headlineHi, summaryHi };
+      }
+    });
+  }
+
   return output;
 }
 
@@ -487,42 +586,58 @@ const PARAGRAPHS_SCHEMA = {
 };
 
 export async function translateParagraphsToHindi(paragraphs: string[]): Promise<string[] | null> {
-  const ai = getGeminiClient();
-  if (!ai || paragraphs.length === 0) return null;
+  if (paragraphs.length === 0) return null;
 
   const trimmed = paragraphs.slice(0, 20).map((p) => p.slice(0, 900));
-  const systemInstruction = [
-    'Translate each English news paragraph in the input JSON array into clear, natural Hindi (Devanagari script).',
-    'Return a JSON array of strings with the EXACT same length and order as the input.',
-    'Keep proper nouns, numbers, and dates accurate. Do not add or omit facts.',
-  ].join('\n');
+  let result: (string | null)[] = trimmed.map(() => null);
 
-  try {
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      system_instruction: systemInstruction,
-      input: JSON.stringify(trimmed),
-      store: false,
-      generation_config: {
-        thinking_level: 'minimal',
-      },
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: PARAGRAPHS_SCHEMA,
-      },
-    });
+  const ai = getGeminiClient();
+  if (ai) {
+    const systemInstruction = [
+      'Translate each English news paragraph in the input JSON array into clear, natural Hindi (Devanagari script).',
+      'Return a JSON array of strings with the EXACT same length and order as the input.',
+      'Keep proper nouns, numbers, and dates accurate. Do not add or omit facts.',
+    ].join('\n');
 
-    const jsonText = interaction.output_text ? stripJsonFences(interaction.output_text) : '';
-    if (!jsonText) return null;
-    const parsed = JSON.parse(jsonText) as unknown;
-    if (!Array.isArray(parsed) || parsed.length === 0) return null;
-    return parsed.map((item, idx) =>
-      typeof item === 'string' && item.trim() ? item.trim() : trimmed[idx] ?? '',
-    );
-  } catch (error) {
-    console.warn('[gemini] Article paragraph translation failed:', error instanceof Error ? error.message : String(error));
-    return null;
+    try {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        system_instruction: systemInstruction,
+        input: JSON.stringify(trimmed),
+        store: false,
+        generation_config: {
+          thinking_level: 'minimal',
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: PARAGRAPHS_SCHEMA,
+        },
+      });
+
+      const jsonText = interaction.output_text ? stripJsonFences(interaction.output_text) : '';
+      if (jsonText) {
+        const parsed = JSON.parse(jsonText) as unknown;
+        if (Array.isArray(parsed)) {
+          result = trimmed.map((_, idx) => {
+            const candidate = typeof parsed[idx] === 'string' ? parsed[idx].trim() : '';
+            return candidate && hasDevanagari(candidate) ? candidate : null;
+          });
+        }
+      }
+    } catch (error) {
+      console.warn('[gemini] Article paragraph translation failed:', error instanceof Error ? error.message : String(error));
+    }
   }
+
+  // Fill any missing or untranslated paragraphs via Google Translate so the entire article reads in Hindi.
+  const finalParagraphs = await mapWithConcurrency(trimmed, 4, async (orig, idx) => {
+    const fromGemini = result[idx];
+    if (fromGemini) return fromGemini;
+    const fromGoogle = await googleTranslateToHindi(orig);
+    return fromGoogle || orig;
+  });
+
+  return finalParagraphs.some((p) => hasDevanagari(p)) ? finalParagraphs : null;
 }
 
