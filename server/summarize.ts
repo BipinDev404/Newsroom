@@ -7,6 +7,40 @@ const MAX_STORIES_PER_CATEGORY = 100;
 const GEMINI_BATCH_SIZE = 60; // balanced unsummarized batch across 8 categories
 const RETENTION_WINDOW_MS = 36 * 60 * 60 * 1000;
 const VALID_CATEGORIES = new Set<Category>(CATEGORIES);
+const DEFAULT_GEMINI_COOLDOWN_MS = 10 * 60 * 1000;
+const MAX_GEMINI_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+let geminiCooldownUntilMs = 0;
+
+function isGeminiCoolingDown(): boolean {
+  return Date.now() < geminiCooldownUntilMs;
+}
+
+function parseGeminiRetryDelayMs(message: string): number {
+  const match = message.match(/retry in\s+(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+(?:\.\d+)?)s)?/i);
+  if (!match || (!match[1] && !match[2] && !match[3])) {
+    return DEFAULT_GEMINI_COOLDOWN_MS;
+  }
+  const hours = match[1] ? Number(match[1]) : 0;
+  const minutes = match[2] ? Number(match[2]) : 0;
+  const seconds = match[3] ? Number(match[3]) : 0;
+  const totalMs = Math.ceil((hours * 3600 + minutes * 60 + seconds) * 1000);
+  if (!Number.isFinite(totalMs) || totalMs <= 0) {
+    return DEFAULT_GEMINI_COOLDOWN_MS;
+  }
+  return Math.min(totalMs, MAX_GEMINI_COOLDOWN_MS);
+}
+
+function handleGeminiError(error: unknown, context: string): boolean {
+  const status = (error as { status?: number })?.status;
+  const msg = error instanceof Error ? error.message : String(error);
+  const isRateLimit = status === 429 || /429|rate limit|too_many_requests/i.test(msg);
+  if (isRateLimit) {
+    geminiCooldownUntilMs = Date.now() + parseGeminiRetryDelayMs(msg);
+    return true;
+  }
+  console.warn(`[gemini] ${context}:`, msg);
+  return false;
+}
 
 interface GeminiSummaryItem {
   id: string;
@@ -286,6 +320,10 @@ export async function enrichBatchWithGemini(
     return { stories, isAiGenerated: true };
   }
 
+  if (isGeminiCoolingDown()) {
+    return { stories, isAiGenerated: false };
+  }
+
   const ai = getGeminiClient();
   if (!ai) {
     console.warn('[gemini] GEMINI_API_KEY is not configured; keeping deduplicated feed summaries.');
@@ -309,20 +347,23 @@ export async function enrichBatchWithGemini(
   ].join('\n');
 
   try {
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      system_instruction: systemInstruction,
-      input: JSON.stringify(compactInput),
-      store: false,
-      generation_config: {
-        thinking_level: 'minimal',
+    const interaction = await ai.interactions.create(
+      {
+        model: 'gemini-helium',
+        system_instruction: systemInstruction,
+        input: JSON.stringify(compactInput),
+        store: false,
+        generation_config: {
+          thinking_level: 'minimal',
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: RESPONSE_SCHEMA,
+        },
       },
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: RESPONSE_SCHEMA,
-      },
-    });
+      { maxRetries: 0, timeout: 15000 },
+    );
 
     const jsonText = interaction.output_text?.trim();
     if (!jsonText) {
@@ -369,7 +410,7 @@ export async function enrichBatchWithGemini(
 
     return { stories: enriched, isAiGenerated: true };
   } catch (error) {
-    console.warn('[gemini] Batch summarization failed:', error instanceof Error ? error.message : String(error));
+    handleGeminiError(error, 'Batch summarization failed');
     return { stories, isAiGenerated: false };
   }
 }
@@ -415,21 +456,25 @@ async function translateSingleChunk(
   const validIds = new Set(chunk.map((s) => s.id));
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (isGeminiCoolingDown()) break;
     try {
-      const interaction = await ai.interactions.create({
-        model: 'gemini-helium',
-        system_instruction: systemInstruction,
-        input: JSON.stringify(compactInput),
-        store: false,
-        generation_config: {
-          thinking_level: 'minimal',
+      const interaction = await ai.interactions.create(
+        {
+          model: 'gemini-helium',
+          system_instruction: systemInstruction,
+          input: JSON.stringify(compactInput),
+          store: false,
+          generation_config: {
+            thinking_level: 'minimal',
+          },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: TRANSLATE_SCHEMA,
+          },
         },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: TRANSLATE_SCHEMA,
-        },
-      });
+        { maxRetries: 0, timeout: 12000 },
+      );
 
       const jsonText = interaction.output_text ? stripJsonFences(interaction.output_text) : '';
       if (!jsonText) continue;
@@ -452,8 +497,8 @@ async function translateSingleChunk(
         return output;
       }
     } catch (error) {
-      if (attempt === 1) {
-        console.warn('[gemini] On-demand Hindi translation failed:', error instanceof Error ? error.message : String(error));
+      if (handleGeminiError(error, 'On-demand Hindi translation failed')) {
+        break;
       }
     }
   }
@@ -532,8 +577,8 @@ export async function translateStoriesToHindi(
 
   const output: Record<string, { headlineHi: string; summaryHi: string }> = {};
 
-  // Step 1: Try Gemini first for natural editorial phrasing when configured.
-  const ai = getGeminiClient();
+  // Step 1: Try Gemini first for natural editorial phrasing when configured and not in quota cooldown.
+  const ai = isGeminiCoolingDown() ? null : getGeminiClient();
   if (ai) {
     const CHUNK_SIZE = 10;
     const chunks: Story[][] = [];
@@ -591,7 +636,7 @@ export async function translateParagraphsToHindi(paragraphs: string[]): Promise<
   const trimmed = paragraphs.slice(0, 20).map((p) => p.slice(0, 900));
   let result: (string | null)[] = trimmed.map(() => null);
 
-  const ai = getGeminiClient();
+  const ai = isGeminiCoolingDown() ? null : getGeminiClient();
   if (ai) {
     const systemInstruction = [
       'Translate each English news paragraph in the input JSON array into clear, natural Hindi (Devanagari script).',
@@ -600,20 +645,23 @@ export async function translateParagraphsToHindi(paragraphs: string[]): Promise<
     ].join('\n');
 
     try {
-      const interaction = await ai.interactions.create({
-        model: 'gemini-helium',
-        system_instruction: systemInstruction,
-        input: JSON.stringify(trimmed),
-        store: false,
-        generation_config: {
-          thinking_level: 'minimal',
+      const interaction = await ai.interactions.create(
+        {
+          model: 'gemini-helium',
+          system_instruction: systemInstruction,
+          input: JSON.stringify(trimmed),
+          store: false,
+          generation_config: {
+            thinking_level: 'minimal',
+          },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: PARAGRAPHS_SCHEMA,
+          },
         },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: PARAGRAPHS_SCHEMA,
-        },
-      });
+        { maxRetries: 0, timeout: 12000 },
+      );
 
       const jsonText = interaction.output_text ? stripJsonFences(interaction.output_text) : '';
       if (jsonText) {
@@ -626,7 +674,7 @@ export async function translateParagraphsToHindi(paragraphs: string[]): Promise<
         }
       }
     } catch (error) {
-      console.warn('[gemini] Article paragraph translation failed:', error instanceof Error ? error.message : String(error));
+      handleGeminiError(error, 'Article paragraph translation failed');
     }
   }
 

@@ -5,10 +5,12 @@ import {
   ExternalLink,
   Headphones,
   Languages,
+  Share2,
   ThumbsDown,
   ThumbsUp,
 } from 'lucide-react';
 import type { Category, Language, Story } from '../types';
+import { ShareModal } from './ShareModal';
 
 interface ArticleDetailProps {
   story: Story;
@@ -39,6 +41,7 @@ const COPY = {
     dislike: 'Dislike',
     save: 'Save',
     saved: 'Saved',
+    share: 'Share',
     playStory: 'Play audio',
     stopAudio: 'Stop audio',
     translateToHi: 'Translate to Hindi',
@@ -55,6 +58,7 @@ const COPY = {
     dislike: 'नापसंद',
     save: 'सहेजें',
     saved: 'सहेजा गया',
+    share: 'साझा करें',
     playStory: 'ऑडियो सुनें',
     stopAudio: 'ऑडियो बंद करें',
     translateToHi: 'हिंदी में अनुवाद करें',
@@ -124,21 +128,22 @@ export function ArticleDetail({
   const [readTimeMinutes, setReadTimeMinutes] = useState<number>(1);
   const [extracted, setExtracted] = useState<boolean>(false);
   const [loadingBody, setLoadingBody] = useState<boolean>(true);
+  const [shareOpen, setShareOpen] = useState<boolean>(false);
 
   const headline = isHindiView && story.headlineHi.trim() ? story.headlineHi : story.headline;
   const summary = isHindiView && story.summaryHi.trim() ? story.summaryHi : story.summaryEn;
   const formattedDate = formatPublishedDate(story.publishedAt, uiLang);
 
-  // Close cleanly with Escape key.
+  // Close cleanly with Escape key (let ShareModal consume Escape first when open).
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !shareOpen) {
         onBack();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onBack]);
+  }, [onBack, shareOpen]);
 
   // Reset per-article state when navigating to a different story.
   useEffect(() => {
@@ -146,6 +151,7 @@ export function ArticleDetail({
     setReadTimeMinutes(1);
     setExtracted(false);
     setLoadingBody(true);
+    setShareOpen(false);
   }, [story.id]);
 
   // Fetch plain-text article body (and Hindi translation when viewing Hindi).
@@ -365,6 +371,17 @@ export function ArticleDetail({
           />
           <span className="hidden sm:inline">{isSaved ? copy.saved : copy.save}</span>
         </button>
+
+        <button
+          type="button"
+          onClick={() => setShareOpen(true)}
+          aria-label={copy.share}
+          title={copy.share}
+          className="ml-auto flex items-center gap-1.5 py-1 text-neutral-600 hover:text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-blue-400 dark:focus-visible:outline-blue-400"
+        >
+          <Share2 size={16} strokeWidth={1.75} />
+          <span className="hidden sm:inline">{copy.share}</span>
+        </button>
       </div>
 
       {/* Article body */}
@@ -396,6 +413,20 @@ export function ArticleDetail({
           </a>
         </div>
       )}
+      <ShareModal
+        open={shareOpen}
+        storyId={story.id}
+        headline={headline}
+        summary={summary}
+        categoryLabel={categoryLabels[story.category]}
+        source={story.source}
+        dateLabel={formattedDate}
+        readTimeLabel={hasFullBody ? `${readTimeMinutes} ${copy.minRead}` : undefined}
+        url={safeUrl ?? ''}
+        uiLang={uiLang}
+        displayLang={displayLang}
+        onClose={() => setShareOpen(false)}
+      />
     </article>
   );
 }
