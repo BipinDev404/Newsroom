@@ -19,6 +19,18 @@ export interface StorySnapshot {
 const VOTES_KEY = 'newsroom-votes';
 const SAVED_KEY = 'newsroom-saved';
 const SIGNALS_KEY = 'newsroom-signals';
+const READS_KEY = 'newsroom-reads';
+
+export type ReadIntent = 'read' | 'original';
+
+export interface ReadSignalRecord {
+  id: string;
+  source: string;
+  headline: string;
+  summaryEn: string;
+  intent: ReadIntent;
+  at: number;
+}
 
 export interface SignalRecord {
   id: string;
@@ -237,6 +249,28 @@ export function saveSignals(signals: Record<string, SignalRecord>): void {
   }
 }
 
+export function loadReads(): Record<string, ReadSignalRecord> {
+  try {
+    const raw = window.localStorage.getItem(READS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object') return {};
+    return parsed as Record<string, ReadSignalRecord>;
+  } catch {
+    return {};
+  }
+}
+
+export function saveReads(reads: Record<string, ReadSignalRecord>): void {
+  try {
+    const entries = Object.entries(reads).sort((a, b) => (b[1].at || 0) - (a[1].at || 0));
+    const trimmed = entries.length > 400 ? Object.fromEntries(entries.slice(0, 400)) : reads;
+    window.localStorage.setItem(READS_KEY, JSON.stringify(trimmed));
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
 export interface PreferenceProfile {
   hasSignals: boolean;
   sourceWeights: Record<string, number>;
@@ -250,6 +284,7 @@ export function buildPreferenceProfile(
   savedStories: StorySnapshot[],
   signals: Record<string, SignalRecord>,
   storiesById: Map<string, Story>,
+  reads: Record<string, ReadSignalRecord> = {},
 ): PreferenceProfile {
   const sourceWeights: Record<string, number> = {};
   const keywordWeights: Record<string, number> = {};
@@ -295,6 +330,13 @@ export function buildPreferenceProfile(
   // Save carries exactly double the weight of Like.
   for (const saved of savedStories) {
     applySignal(saved, 2);
+  }
+
+  // Reading clicks carry strong cross-category interest:
+  // opening full details = +1.5, clicking through to the Original article = +2.5.
+  for (const read of Object.values(reads)) {
+    const mult = read.intent === 'original' ? 2.5 : 1.5;
+    applySignal(read, mult);
   }
 
   return {

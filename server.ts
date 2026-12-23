@@ -24,9 +24,14 @@ import {
 import {
   enrichBatchWithGemini,
   mergeAndDeduplicateStories,
+  translateParagraphsToHindi,
   translateStoriesToHindi,
 } from './server/summarize.ts';
+import { fetchArticleDetails } from './server/article.ts';
 import { resolveVoice, synthesizeStoryAudio } from './server/tts.ts';
+
+const articleHiCache = new Map<string, string[]>();
+const MAX_ARTICLE_HI_CACHE = 80;
 
 const PORT = Number.parseInt(process.env.PORT ?? '3000', 10) || 3000;
 const ONE_HOUR_MS = 60 * 60 * 1000;
@@ -436,6 +441,55 @@ async function startServer() {
       voice: synthesized.voice,
       headline,
       summary,
+    });
+  });
+
+  app.post('/api/article', async (req, res) => {
+    const body = req.body as { id?: unknown; lang?: unknown } | undefined;
+    const id = typeof body?.id === 'string' && VALID_STORY_ID.test(body.id) ? body.id : '';
+    const lang: Language = body?.lang === 'hi' ? 'hi' : 'en';
+
+    if (!id) {
+      res.status(400).json({ error: 'Invalid story id.' });
+      return;
+    }
+
+    const edition = await getSavedEdition();
+    const story = edition?.stories.find((s) => s.id === id);
+    if (!story) {
+      res.status(404).json({ error: 'Story not found.' });
+      return;
+    }
+
+    const details = await fetchArticleDetails(story.id, story.url, story.summaryEn);
+    let paragraphs = details.paragraphs;
+    let translated = false;
+
+    if (lang === 'hi' && paragraphs.length > 0) {
+      const cachedHi = articleHiCache.get(story.id);
+      if (cachedHi && cachedHi.length > 0) {
+        paragraphs = cachedHi;
+        translated = true;
+      } else {
+        const hiParagraphs = await translateParagraphsToHindi(paragraphs);
+        if (hiParagraphs && hiParagraphs.length > 0) {
+          if (articleHiCache.size >= MAX_ARTICLE_HI_CACHE) {
+            const oldest = articleHiCache.keys().next().value;
+            if (oldest) articleHiCache.delete(oldest);
+          }
+          articleHiCache.set(story.id, hiParagraphs);
+          paragraphs = hiParagraphs;
+          translated = true;
+        }
+      }
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      paragraphs,
+      readTimeMinutes: details.readTimeMinutes,
+      extracted: details.extracted,
+      translated,
     });
   });
 

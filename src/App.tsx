@@ -8,16 +8,21 @@ import { doc, getDoc } from 'firebase/firestore';
 import { Bookmark, Headphones, Languages, Search, ThumbsDown, ThumbsUp, X } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import { AudioBar, type ListenCategory } from './components/AudioBar';
+import { ArticleDetail } from './components/ArticleDetail';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import {
   buildPreferenceProfile,
+  loadReads,
   loadSavedStories,
   loadSignals,
   loadVotes,
+  saveReads,
   saveSavedStories,
   saveSignals,
   saveVotes,
   scoreStory,
+  type ReadIntent,
+  type ReadSignalRecord,
   type SignalRecord,
   type StorySnapshot,
   type VotesMap,
@@ -222,6 +227,8 @@ function StoryBlock({
   isSaved,
   isTranslating,
   isAudioActive,
+  onOpenStory,
+  onOpenOriginal,
   onLike,
   onDislike,
   onToggleSave,
@@ -235,6 +242,8 @@ function StoryBlock({
   isSaved: boolean;
   isTranslating: boolean;
   isAudioActive: boolean;
+  onOpenStory: (story: Story) => void;
+  onOpenOriginal: (story: Story) => void;
   onLike: (story: Story) => void;
   onDislike: (story: Story) => void;
   onToggleSave: (story: Story) => void;
@@ -251,18 +260,13 @@ function StoryBlock({
   return (
     <article className="py-7 sm:py-9">
       <h2 className="text-2xl font-bold leading-snug tracking-tight text-neutral-950 dark:text-neutral-50 sm:text-3xl [text-wrap:balance]">
-        {safeUrl ? (
-          <a
-            href={safeUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="hover:text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:hover:text-blue-400 dark:focus-visible:outline-blue-400"
-          >
-            {headline}
-          </a>
-        ) : (
-          headline
-        )}
+        <button
+          type="button"
+          onClick={() => onOpenStory(story)}
+          className="text-left hover:text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:hover:text-blue-400 dark:focus-visible:outline-blue-400"
+        >
+          {headline}
+        </button>
       </h2>
 
       {summary && (
@@ -289,6 +293,7 @@ function StoryBlock({
                 href={safeUrl}
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={() => onOpenOriginal(story)}
                 className="font-medium text-blue-700 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400"
               >
                 {copy.original} ↗
@@ -429,11 +434,14 @@ function NewsroomApp() {
   const [votes, setVotes] = useState<VotesMap>(() => loadVotes());
   const [savedStories, setSavedStories] = useState<StorySnapshot[]>(() => loadSavedStories());
   const [signals, setSignals] = useState<Record<string, SignalRecord>>(() => loadSignals());
+  const [reads, setReads] = useState<Record<string, ReadSignalRecord>>(() => loadReads());
+  const [selectedStoryId, setSelectedStoryId] = useState<string | null>(null);
   const [orderedIds, setOrderedIds] = useState<string[]>([]);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const lastScrollYRef = useRef(0);
+  const savedScrollYRef = useRef(0);
   const pollAttemptsRef = useRef(0);
   const pollTimerRef = useRef<number | null>(null);
   const attemptedTranslateRef = useRef<Set<string>>(new Set());
@@ -442,6 +450,7 @@ function NewsroomApp() {
   const votesRef = useRef<VotesMap>(votes);
   const savedStoriesRef = useRef<StorySnapshot[]>(savedStories);
   const signalsRef = useRef<Record<string, SignalRecord>>(signals);
+  const readsRef = useRef<Record<string, ReadSignalRecord>>(reads);
   const storiesFingerprintRef = useRef<string>('');
   const listenQueueRef = useRef<Story[]>([]);
 
@@ -449,6 +458,7 @@ function NewsroomApp() {
   votesRef.current = votes;
   savedStoriesRef.current = savedStories;
   signalsRef.current = signals;
+  readsRef.current = reads;
 
   const copy = LABELS[lang];
   const savedIds = useMemo(() => new Set(savedStories.map((s) => s.id)), [savedStories]);
@@ -598,15 +608,63 @@ function NewsroomApp() {
     });
   };
 
+  const recordReadIntent = (story: Story, intent: ReadIntent) => {
+    const existing = readsRef.current[story.id];
+    const finalIntent: ReadIntent =
+      existing?.intent === 'original' || intent === 'original' ? 'original' : 'read';
+    const nextReads: Record<string, ReadSignalRecord> = {
+      ...readsRef.current,
+      [story.id]: {
+        id: story.id,
+        source: story.source,
+        headline: story.headline,
+        summaryEn: story.summaryEn,
+        intent: finalIntent,
+        at: Date.now(),
+      },
+    };
+    setReads(nextReads);
+    saveReads(nextReads);
+    readsRef.current = nextReads;
+    rerankTailAfterStory(story.id, votesRef.current, savedStoriesRef.current, signalsRef.current, nextReads);
+  };
+
+  const handleOpenStory = (story: Story) => {
+    savedScrollYRef.current = window.scrollY;
+    setSelectedStoryId(story.id);
+    setHeaderVisible(true);
+    recordReadIntent(story, 'read');
+    window.scrollTo({ top: 0 });
+  };
+
+  const handleCloseDetail = () => {
+    setSelectedStoryId(null);
+    const restoreY = savedScrollYRef.current;
+    window.requestAnimationFrame(() => {
+      window.scrollTo({ top: restoreY });
+    });
+  };
+
+  const handleOpenOriginal = (story: Story) => {
+    recordReadIntent(story, 'original');
+  };
+
   const rerankTailAfterStory = (
     clickedStoryId: string,
     nextVotes: VotesMap,
     nextSaved: StorySnapshot[],
     nextSignals: Record<string, SignalRecord>,
+    nextReads: Record<string, ReadSignalRecord> = readsRef.current,
   ) => {
     if (tab === 'Saved') return;
     const isSearching = query.trim().length > 0;
-    const nextProfile = buildPreferenceProfile(nextVotes, nextSaved, nextSignals, storiesById);
+    const nextProfile = buildPreferenceProfile(
+      nextVotes,
+      nextSaved,
+      nextSignals,
+      storiesById,
+      nextReads,
+    );
 
     setOrderedIds((prevIds) => {
       const idx = prevIds.indexOf(clickedStoryId);
@@ -888,7 +946,13 @@ function NewsroomApp() {
     activeSaved: StorySnapshot[],
     activeSignals: Record<string, SignalRecord>,
   ): Story[] => {
-    const activeProfile = buildPreferenceProfile(activeVotes, activeSaved, activeSignals, storiesById);
+    const activeProfile = buildPreferenceProfile(
+      activeVotes,
+      activeSaved,
+      activeSignals,
+      storiesById,
+      readsRef.current,
+    );
     const base = applyHideDisliked ? list.filter((s) => activeVotes[s.id] !== 'dislike') : list;
     const scored = base.map((story) => ({
       story,
@@ -1293,7 +1357,10 @@ function NewsroomApp() {
                 <button
                   key={item}
                   type="button"
-                  onClick={() => setTab(item)}
+                  onClick={() => {
+                    setTab(item);
+                    if (selectedStoryId) setSelectedStoryId(null);
+                  }}
                   aria-current={active ? 'page' : undefined}
                   className={
                     active
@@ -1309,7 +1376,31 @@ function NewsroomApp() {
         </div>
 
         <main>
-          {loading ? (
+          {selectedStoryId && (storiesById.get(selectedStoryId) ?? savedById.get(selectedStoryId)) ? (
+            (() => {
+              const activeStory = (storiesById.get(selectedStoryId) ?? savedById.get(selectedStoryId))!;
+              return (
+                <ArticleDetail
+                  story={activeStory}
+                  uiLang={lang}
+                  displayLang={cardLangOverrides[activeStory.id] ?? lang}
+                  categoryLabel={copy.categories[activeStory.category]}
+                  categoryLabels={copy.categories}
+                  vote={votes[activeStory.id]}
+                  isSaved={savedIds.has(activeStory.id)}
+                  isTranslatingCard={translatingIds.has(activeStory.id)}
+                  isAudioActive={activeAudioStoryId === activeStory.id}
+                  onBack={handleCloseDetail}
+                  onLike={handleLike}
+                  onDislike={handleDislike}
+                  onToggleSave={handleToggleSave}
+                  onTranslateCard={handleTranslateCard}
+                  onPlayCard={handlePlayCard}
+                  onOpenOriginal={handleOpenOriginal}
+                />
+              );
+            })()
+          ) : loading ? (
             <div className="flex justify-center py-20">
               <Spinner size="md" label={copy.loading} />
             </div>
@@ -1344,6 +1435,8 @@ function NewsroomApp() {
                     isSaved={savedIds.has(story.id)}
                     isTranslating={translatingIds.has(story.id)}
                     isAudioActive={activeAudioStoryId === story.id}
+                    onOpenStory={handleOpenStory}
+                    onOpenOriginal={handleOpenOriginal}
                     onLike={handleLike}
                     onDislike={handleDislike}
                     onToggleSave={handleToggleSave}
@@ -1373,20 +1466,17 @@ function NewsroomApp() {
         </main>
 
         <footer className="mt-8 border-t border-neutral-200 pt-6 text-xs text-neutral-500 dark:border-neutral-800 dark:text-neutral-400">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <p>{copy.aiNote}</p>
-            <p>
-              Newsroom made by{' '}
-              <a
-                href="https://bipin.site"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="font-medium text-blue-700 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400"
-              >
-                Bipin Yadav
-              </a>
-            </p>
-          </div>
+          <p>
+            Newsroom made by{' '}
+            <a
+              href="https://bipin.site"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-medium text-blue-700 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400"
+            >
+              Bipin Yadav
+            </a>
+          </p>
         </footer>
       </div>
     </div>

@@ -481,3 +481,48 @@ export async function translateStoriesToHindi(
   return output;
 }
 
+const PARAGRAPHS_SCHEMA = {
+  type: 'array',
+  items: { type: 'string' },
+};
+
+export async function translateParagraphsToHindi(paragraphs: string[]): Promise<string[] | null> {
+  const ai = getGeminiClient();
+  if (!ai || paragraphs.length === 0) return null;
+
+  const trimmed = paragraphs.slice(0, 20).map((p) => p.slice(0, 900));
+  const systemInstruction = [
+    'Translate each English news paragraph in the input JSON array into clear, natural Hindi (Devanagari script).',
+    'Return a JSON array of strings with the EXACT same length and order as the input.',
+    'Keep proper nouns, numbers, and dates accurate. Do not add or omit facts.',
+  ].join('\n');
+
+  try {
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      system_instruction: systemInstruction,
+      input: JSON.stringify(trimmed),
+      store: false,
+      generation_config: {
+        thinking_level: 'minimal',
+      },
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: PARAGRAPHS_SCHEMA,
+      },
+    });
+
+    const jsonText = interaction.output_text ? stripJsonFences(interaction.output_text) : '';
+    if (!jsonText) return null;
+    const parsed = JSON.parse(jsonText) as unknown;
+    if (!Array.isArray(parsed) || parsed.length === 0) return null;
+    return parsed.map((item, idx) =>
+      typeof item === 'string' && item.trim() ? item.trim() : trimmed[idx] ?? '',
+    );
+  } catch (error) {
+    console.warn('[gemini] Article paragraph translation failed:', error instanceof Error ? error.message : String(error));
+    return null;
+  }
+}
+
