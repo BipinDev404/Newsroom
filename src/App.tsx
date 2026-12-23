@@ -5,6 +5,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { doc, getDoc } from 'firebase/firestore';
+import { Search, X } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { CATEGORIES, type Category, type Language, type NewsApiResponse, type Story, type TabFilter } from './types';
@@ -16,8 +17,11 @@ const LABELS = {
   en: {
     updated: 'Updated',
     updating: 'Updating…',
+    translating: 'Translating…',
     stories: 'stories',
     searchPlaceholder: 'Search',
+    openSearch: 'Search',
+    closeSearch: 'Close search',
     clearSearch: 'Clear',
     original: 'Original',
     loading: 'Loading…',
@@ -51,8 +55,11 @@ const LABELS = {
   hi: {
     updated: 'अपडेट',
     updating: 'अपडेट हो रहा है…',
+    translating: 'हिंदी में अनुवाद हो रहा है…',
     stories: 'समाचार',
-    searchPlaceholder: 'खोजें',
+    searchPlaceholder: 'समाचार खोजें',
+    openSearch: 'खोजें',
+    closeSearch: 'खोज बंद करें',
     clearSearch: 'हटाएं',
     original: 'मूल लेख',
     loading: 'लोड हो रहा है…',
@@ -113,20 +120,26 @@ function formatRelativeTime(iso: string, lang: Language): string {
   if (Number.isNaN(ts)) return '';
   const diffMin = Math.max(0, Math.floor((Date.now() - ts) / 60000));
   if (diffMin < 1) return lang === 'hi' ? 'अभी' : 'Just now';
-  if (diffMin < 60) return lang === 'hi' ? `${diffMin} मि पहले` : `${diffMin}m ago`;
+  if (diffMin < 60) return lang === 'hi' ? `${diffMin} मिनट पहले` : `${diffMin}m ago`;
   const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return lang === 'hi' ? `${diffHr} घं पहले` : `${diffHr}h ago`;
+  if (diffHr < 24) return lang === 'hi' ? `${diffHr} घंटे पहले` : `${diffHr}h ago`;
   const diffDay = Math.floor(diffHr / 24);
-  return lang === 'hi' ? `${diffDay} दि पहले` : `${diffDay}d ago`;
+  return lang === 'hi' ? `${diffDay} दिन पहले` : `${diffDay}d ago`;
+}
+
+function needsHindiTranslation(story: Story): boolean {
+  if (!story.headlineHi.trim()) return true;
+  if (story.summaryEn.trim() && !story.summaryHi.trim()) return true;
+  return false;
 }
 
 function getHeadline(story: Story, lang: Language): string {
-  if (lang === 'hi' && story.headlineHi) return story.headlineHi;
+  if (lang === 'hi' && story.headlineHi.trim()) return story.headlineHi;
   return story.headline;
 }
 
 function getSummary(story: Story, lang: Language): string {
-  if (lang === 'hi' && story.summaryHi) return story.summaryHi;
+  if (lang === 'hi' && story.summaryHi.trim()) return story.summaryHi;
   return story.summaryEn;
 }
 
@@ -212,10 +225,12 @@ function NewsroomApp() {
   const [stories, setStories] = useState<Story[]>([]);
   const [updatedAt, setUpdatedAt] = useState<string>('');
   const [refreshing, setRefreshing] = useState(false);
+  const [translating, setTranslating] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const [tab, setTab] = useState<TabFilter>('All');
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [lang, setLang] = useState<Language>(() => {
     try {
       return window.localStorage.getItem('newsroom-lang') === 'hi' ? 'hi' : 'en';
@@ -224,8 +239,12 @@ function NewsroomApp() {
     }
   });
   const [query, setQuery] = useState('');
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const pollAttemptsRef = useRef(0);
   const pollTimerRef = useRef<number | null>(null);
+  const attemptedTranslateRef = useRef<Set<string>>(new Set());
+  const inFlightTranslateRef = useRef(false);
 
   const copy = LABELS[lang];
 
@@ -237,6 +256,21 @@ function NewsroomApp() {
       // Ignore storage errors in restricted contexts.
     }
   };
+
+  const toggleSearch = () => {
+    setSearchOpen((prev) => {
+      if (prev) {
+        setQuery('');
+      }
+      return !prev;
+    });
+  };
+
+  useEffect(() => {
+    if (searchOpen) {
+      searchInputRef.current?.focus();
+    }
+  }, [searchOpen]);
 
   useEffect(() => {
     document.documentElement.lang = lang;
@@ -327,90 +361,190 @@ function NewsroomApp() {
         story.summaryEn.toLowerCase().includes(normalizedQuery) ||
         story.summaryHi.toLowerCase().includes(normalizedQuery) ||
         story.source.toLowerCase().includes(normalizedQuery) ||
-        story.category.toLowerCase().includes(normalizedQuery)
+        story.category.toLowerCase().includes(normalizedQuery) ||
+        LABELS.hi.categories[story.category].toLowerCase().includes(normalizedQuery)
       );
     });
   }, [stories, tab, query]);
 
-  const visibleStories = filteredStories.slice(0, visibleCount);
+  const visibleStories = useMemo(
+    () => filteredStories.slice(0, visibleCount),
+    [filteredStories, visibleCount],
+  );
+
+  // Translate currently visible stories into Hindi on demand whenever Hindi mode is active.
+  useEffect(() => {
+    if (lang !== 'hi' || loading || inFlightTranslateRef.current) return;
+
+    const missingIds = visibleStories
+      .filter((story) => needsHindiTranslation(story) && !attemptedTranslateRef.current.has(story.id))
+      .map((story) => story.id)
+      .slice(0, PAGE_SIZE);
+
+    if (missingIds.length === 0) return;
+
+    for (const id of missingIds) {
+      attemptedTranslateRef.current.add(id);
+    }
+
+    let cancelled = false;
+    inFlightTranslateRef.current = true;
+    setTranslating(true);
+
+    fetch('/api/translate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: missingIds }),
+    })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return (await res.json()) as {
+          translations?: Record<string, { headlineHi: string; summaryHi: string }>;
+        };
+      })
+      .then((data) => {
+        const translations = data.translations;
+        if (!translations || Object.keys(translations).length === 0) return;
+        setStories((prev) =>
+          prev.map((story) => {
+            const t = translations[story.id];
+            if (!t) return story;
+            return {
+              ...story,
+              headlineHi: t.headlineHi || story.headlineHi,
+              summaryHi: t.summaryHi || story.summaryHi,
+            };
+          }),
+        );
+      })
+      .catch(() => {
+        // Allow retry on next navigation if network request failed transiently.
+        for (const id of missingIds) {
+          attemptedTranslateRef.current.delete(id);
+        }
+      })
+      .finally(() => {
+        inFlightTranslateRef.current = false;
+        if (!cancelled) {
+          setTranslating(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [lang, loading, visibleStories]);
+
   const leadStory = visibleStories[0] ?? null;
   const remainingStories = visibleStories.slice(1);
   const remainingCount = Math.max(0, filteredStories.length - visibleStories.length);
   const formattedUpdated = updatedAt ? formatUpdatedTime(updatedAt, lang) : '';
 
+  const statusLine = refreshing
+    ? copy.updating
+    : translating
+      ? copy.translating
+      : formattedUpdated
+        ? `${copy.updated} ${formattedUpdated} · ${filteredStories.length} ${copy.stories}`
+        : '';
+
   return (
     <div className="min-h-screen bg-white text-neutral-950 dark:bg-[#0a0a0a] dark:text-neutral-50">
       <div className="mx-auto max-w-2xl px-5 py-8 sm:px-6 sm:py-12">
         <header className="border-b border-neutral-200 pb-6 dark:border-neutral-800">
-          <div className="flex flex-wrap items-baseline justify-between gap-4">
-            <h1 className="text-2xl font-bold tracking-tight whitespace-nowrap shrink-0 sm:text-3xl">
+          <div className="flex items-center justify-between gap-4">
+            <h1 className="text-4xl font-bold leading-none tracking-tight whitespace-nowrap shrink-0 sm:text-5xl">
               Newsroom
             </h1>
 
-            <div className="flex items-center gap-2 text-xs whitespace-nowrap shrink-0">
+            <div className="flex items-center gap-4 shrink-0">
+              <div className="flex items-center gap-2 text-sm whitespace-nowrap">
+                <button
+                  type="button"
+                  onClick={() => handleLangChange('en')}
+                  aria-pressed={lang === 'en'}
+                  className={
+                    lang === 'en'
+                      ? 'font-semibold text-blue-700 underline underline-offset-4 dark:text-blue-400'
+                      : 'text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100'
+                  }
+                >
+                  EN
+                </button>
+                <span className="text-neutral-300 dark:text-neutral-700" aria-hidden="true">
+                  /
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleLangChange('hi')}
+                  aria-pressed={lang === 'hi'}
+                  className={
+                    lang === 'hi'
+                      ? 'font-semibold text-blue-700 underline underline-offset-4 dark:text-blue-400'
+                      : 'text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100'
+                  }
+                >
+                  हिन्दी
+                </button>
+              </div>
+
               <button
                 type="button"
-                onClick={() => handleLangChange('en')}
-                aria-pressed={lang === 'en'}
+                onClick={toggleSearch}
+                aria-expanded={searchOpen}
+                aria-label={searchOpen ? copy.closeSearch : copy.openSearch}
                 className={
-                  lang === 'en'
-                    ? 'font-semibold text-blue-700 underline underline-offset-4 dark:text-blue-400'
-                    : 'text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100'
+                  searchOpen
+                    ? 'flex h-9 w-9 items-center justify-center text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400'
+                    : 'flex h-9 w-9 items-center justify-center text-neutral-700 hover:text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-300 dark:hover:text-blue-400 dark:focus-visible:outline-blue-400'
                 }
               >
-                EN
-              </button>
-              <span className="text-neutral-300 dark:text-neutral-700" aria-hidden="true">
-                /
-              </span>
-              <button
-                type="button"
-                onClick={() => handleLangChange('hi')}
-                aria-pressed={lang === 'hi'}
-                className={
-                  lang === 'hi'
-                    ? 'font-semibold text-blue-700 underline underline-offset-4 dark:text-blue-400'
-                    : 'text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100'
-                }
-              >
-                हिन्दी
+                {searchOpen ? <X size={20} strokeWidth={1.75} /> : <Search size={20} strokeWidth={1.75} />}
               </button>
             </div>
           </div>
 
-          <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <p className="text-xs text-neutral-500 dark:text-neutral-400 tabular-nums whitespace-nowrap">
-              {refreshing
-                ? copy.updating
-                : formattedUpdated
-                  ? `${copy.updated} ${formattedUpdated} · ${filteredStories.length} ${copy.stories}`
-                  : ''}
+          {statusLine && (
+            <p className="mt-4 text-xs text-neutral-500 dark:text-neutral-400 tabular-nums">
+              {statusLine}
             </p>
+          )}
 
-            <div className="relative w-full sm:w-56">
+          {searchOpen && (
+            <div className="relative mt-4">
               <input
+                ref={searchInputRef}
                 type="search"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    setQuery('');
+                    setSearchOpen(false);
+                  }
+                }}
                 placeholder={copy.searchPlaceholder}
                 aria-label={copy.searchPlaceholder}
-                className="w-full border-b border-neutral-300 bg-transparent py-1.5 pr-12 text-sm text-neutral-950 placeholder:text-neutral-400 focus:border-blue-700 focus:outline-none dark:border-neutral-700 dark:text-neutral-50 dark:placeholder:text-neutral-500 dark:focus:border-blue-400"
+                className="w-full border-b border-neutral-300 bg-transparent py-2 pr-16 text-base text-neutral-950 placeholder:text-neutral-400 focus:border-blue-700 focus:outline-none dark:border-neutral-700 dark:text-neutral-50 dark:placeholder:text-neutral-500 dark:focus:border-blue-400"
               />
               {query && (
                 <button
                   type="button"
-                  onClick={() => setQuery('')}
-                  className="absolute right-0 top-1.5 text-xs text-blue-700 hover:underline dark:text-blue-400"
+                  onClick={() => {
+                    setQuery('');
+                    searchInputRef.current?.focus();
+                  }}
+                  className="absolute right-0 top-2 text-xs font-medium text-blue-700 hover:underline dark:text-blue-400"
                 >
                   {copy.clearSearch}
                 </button>
               )}
             </div>
-          </div>
+          )}
         </header>
 
         <nav
-          aria-label="Categories"
+          aria-label={lang === 'hi' ? 'श्रेणियाँ' : 'Categories'}
           className="flex items-center gap-5 overflow-x-auto border-b border-neutral-200 dark:border-neutral-800"
         >
           {TABS.map((item) => {

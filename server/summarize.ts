@@ -4,7 +4,7 @@ import { CATEGORIES, type Category, type Story } from '../src/types.ts';
 import type { RawFeedItem } from './feeds.ts';
 
 const MAX_STORIES_PER_CATEGORY = 100;
-const GEMINI_BATCH_SIZE = 48; // 6 unsummarized stories per category across 8 categories
+const GEMINI_BATCH_SIZE = 60; // balanced unsummarized batch across 8 categories
 const RETENTION_WINDOW_MS = 36 * 60 * 60 * 1000;
 const VALID_CATEGORIES = new Set<Category>(CATEGORIES);
 
@@ -281,7 +281,7 @@ export async function enrichBatchWithGemini(stories: Story[]): Promise<{
       input: JSON.stringify(compactInput),
       store: false,
       generation_config: {
-        thinking_level: 'low',
+        thinking_level: 'minimal',
       },
       response_format: {
         type: 'text',
@@ -339,3 +339,78 @@ export async function enrichBatchWithGemini(stories: Story[]): Promise<{
     return { stories, isAiGenerated: false };
   }
 }
+
+const TRANSLATE_SCHEMA = {
+  type: 'array',
+  items: {
+    type: 'object',
+    properties: {
+      id: { type: 'string', description: 'Exact id from the input list.' },
+      headlineHi: { type: 'string', description: 'Natural Hindi translation of the headline in Devanagari.' },
+      summaryHi: { type: 'string', description: 'Natural Hindi translation of the summary in Devanagari, empty if input text is empty.' },
+    },
+    required: ['id', 'headlineHi', 'summaryHi'],
+  },
+};
+
+export async function translateStoriesToHindi(
+  stories: Story[],
+): Promise<Record<string, { headlineHi: string; summaryHi: string }>> {
+  const ai = getGeminiClient();
+  if (!ai || stories.length === 0) return {};
+
+  const compactInput = stories.map((story) => ({
+    id: story.id,
+    title: story.headline,
+    text: story.summaryEn.slice(0, 260),
+  }));
+
+  const systemInstruction = [
+    'You are translating Newsroom headlines and short summaries from English into clear, natural Hindi (Devanagari script).',
+    'STRICT RULE: Translate faithfully using ONLY the provided title and text. Keep proper nouns accurate. Do not add facts or extra commentary.',
+    'If text is empty, return an empty string for summaryHi.',
+    'Return one object per input id using the exact id provided.',
+  ].join('\n');
+
+  try {
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      system_instruction: systemInstruction,
+      input: JSON.stringify(compactInput),
+      store: false,
+      generation_config: {
+        thinking_level: 'minimal',
+      },
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: TRANSLATE_SCHEMA,
+      },
+    });
+
+    const jsonText = interaction.output_text?.trim();
+    if (!jsonText) return {};
+
+    const parsed = JSON.parse(jsonText) as unknown;
+    if (!Array.isArray(parsed)) return {};
+
+    const validIds = new Set(stories.map((s) => s.id));
+    const output: Record<string, { headlineHi: string; summaryHi: string }> = {};
+
+    for (const entry of parsed) {
+      if (!entry || typeof entry !== 'object') continue;
+      const item = entry as { id?: unknown; headlineHi?: unknown; summaryHi?: unknown };
+      if (typeof item.id !== 'string' || !validIds.has(item.id)) continue;
+      output[item.id] = {
+        headlineHi: typeof item.headlineHi === 'string' ? item.headlineHi.trim() : '',
+        summaryHi: typeof item.summaryHi === 'string' ? item.summaryHi.trim() : '',
+      };
+    }
+
+    return output;
+  } catch (error) {
+    console.warn('[gemini] On-demand Hindi translation failed:', error instanceof Error ? error.message : String(error));
+    return {};
+  }
+}
+
