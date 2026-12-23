@@ -166,14 +166,15 @@ export function buildPreferenceProfile(
     const item = storiesById.get(id) ?? signals[id];
     if (!item) continue;
     if (vote === 'like') {
-      applySignal(item, 3, 2, 1.5);
+      applySignal(item, 2, 1.5, 1.25);
     } else {
-      applySignal(item, -4, -3, -2.5);
+      applySignal(item, -2.5, -2, -2);
     }
   }
 
+  // Save carries exactly double the weight of Like.
   for (const saved of savedStories) {
-    applySignal(saved, 4, 2.5, 2);
+    applySignal(saved, 4, 3, 2.5);
   }
 
   return {
@@ -184,19 +185,25 @@ export function buildPreferenceProfile(
   };
 }
 
-export function scoreStory(story: Story, profile: PreferenceProfile): number {
+export function scoreStory(
+  story: Story,
+  profile: PreferenceProfile,
+  globalSignals?: Record<string, number>,
+): number {
   const now = Date.now();
   const ts = Date.parse(story.publishedAt) || now;
   const ageHours = Math.max(0, (now - ts) / 3600000);
   // Gentle recency score so fresh news stays relevant (max ~4 points).
   const recencyBoost = Math.max(0, 4 - ageHours * 0.14);
 
-  if (!profile.hasSignals) return recencyBoost;
+  const globalRaw = globalSignals?.[story.category] ?? 0;
+  const globalScore = Math.max(-6, Math.min(6, globalRaw * 0.5));
+
+  if (!profile.hasSignals) return recencyBoost + globalScore;
 
   const catRaw = profile.categoryWeights[story.category] ?? 0;
   const srcRaw = profile.sourceWeights[story.source.toLowerCase()] ?? 0;
-  // Clamp category & source influence so strong signals rank clearly without breaking diversity.
-  const catScore = Math.max(-10, Math.min(10, catRaw * 0.65));
+  const catScore = Math.max(-10, Math.min(10, catRaw * 0.7));
   const srcScore = Math.max(-8, Math.min(8, srcRaw * 0.8));
 
   let kwSum = 0;
@@ -206,5 +213,5 @@ export function scoreStory(story: Story, profile: PreferenceProfile): number {
   }
   const kwScore = Math.max(-10, Math.min(12, kwSum * 0.9));
 
-  return recencyBoost + catScore + srcScore + kwScore;
+  return recencyBoost + globalScore + catScore + srcScore + kwScore;
 }

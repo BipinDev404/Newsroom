@@ -1,6 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { CATEGORIES, type Category, type CategoryCounts, type Edition, type Story } from '../src/types.ts';
+import {
+  CATEGORIES,
+  type Category,
+  type CategoryCounts,
+  type CategorySignals,
+  type Edition,
+  type Story,
+} from '../src/types.ts';
 
 interface FirebaseAppletConfig {
   projectId: string;
@@ -9,7 +16,7 @@ interface FirebaseAppletConfig {
 }
 
 const VALID_CATEGORIES = new Set<Category>(CATEGORIES);
-const MAX_STORIES_PER_CATEGORY = 100;
+const MAX_STORIES_PER_CATEGORY = 120;
 
 function loadFirebaseConfig(): FirebaseAppletConfig {
   const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
@@ -310,3 +317,119 @@ export async function saveEditionToFirestore(input: {
 
   return true;
 }
+
+export function createEmptySignals(): CategorySignals {
+  return {
+    World: 0,
+    India: 0,
+    Tech: 0,
+    Business: 0,
+    Science: 0,
+    Sports: 0,
+    Entertainment: 0,
+    Health: 0,
+  };
+}
+
+export async function loadSignalsFromFirestore(): Promise<CategorySignals> {
+  const { apiKey } = getConfig();
+  const url = `${getBaseDocumentsUrl()}/editions/signals?key=${encodeURIComponent(apiKey)}`;
+
+  try {
+    const response = await fetch(url, {
+      method: 'GET',
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!response.ok) {
+      return createEmptySignals();
+    }
+    const doc = (await response.json()) as { fields?: Record<string, FirestoreValue> };
+    const fields = doc.fields;
+    if (!fields) return createEmptySignals();
+    const result = createEmptySignals();
+    for (const cat of CATEGORIES) {
+      result[cat] = Number.parseInt(fields[cat]?.integerValue ?? '0', 10) || 0;
+    }
+    return result;
+  } catch {
+    return createEmptySignals();
+  }
+}
+
+export async function incrementCategorySignal(category: Category, delta: number): Promise<CategorySignals | null> {
+  if (!VALID_CATEGORIES.has(category)) return null;
+  const clampedDelta = Math.max(-2, Math.min(2, Math.trunc(delta)));
+  if (clampedDelta === 0) return null;
+
+  const { apiKey } = getConfig();
+  const docUrl = `${getBaseDocumentsUrl()}/editions/signals?key=${encodeURIComponent(apiKey)}`;
+  const commitUrl = `${getBaseDocumentsUrl()}:commit?key=${encodeURIComponent(apiKey)}`;
+  const docName = getDocumentResourceName('editions/signals');
+
+  const checkRes = await fetch(docUrl, {
+    method: 'GET',
+    signal: AbortSignal.timeout(6000),
+  });
+
+  if (checkRes.status === 404) {
+    const initial = createEmptySignals();
+    initial[category] = clampedDelta;
+    const fields: Record<string, FirestoreValue> = {};
+    for (const cat of CATEGORIES) {
+      fields[cat] = { integerValue: String(initial[cat]) };
+    }
+
+    const createRes = await fetch(commitUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        writes: [
+          {
+            update: { name: docName, fields },
+            updateTransforms: [{ fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' }],
+            currentDocument: { exists: false },
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (createRes.ok) {
+      return initial;
+    }
+    const createErr = await createRes.text().catch(() => '');
+    // If another concurrent request just created it, fall through to transform.
+    if (!createErr.includes('ALREADY_EXISTS') && createRes.status !== 409) {
+      console.warn('[firestore] Signals create rejected:', createRes.status, createErr.slice(0, 200));
+      return null;
+    }
+  }
+
+  const transformRes = await fetch(commitUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      writes: [
+        {
+          transform: {
+            document: docName,
+            fieldTransforms: [
+              { fieldPath: category, increment: { integerValue: String(clampedDelta) } },
+              { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
+            ],
+          },
+        },
+      ],
+    }),
+    signal: AbortSignal.timeout(8000),
+  });
+
+  if (transformRes.ok) {
+    return loadSignalsFromFirestore();
+  }
+
+  const errText = await transformRes.text().catch(() => '');
+  console.warn('[firestore] Signals increment rejected:', transformRes.status, errText.slice(0, 200));
+  return null;
+}
+

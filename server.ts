@@ -2,11 +2,23 @@ import 'dotenv/config';
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Edition, NewsApiResponse, Story } from './src/types.ts';
+import {
+  CATEGORIES,
+  type Category,
+  type CategorySignals,
+  type Edition,
+  type Language,
+  type NewsApiResponse,
+  type SignalAction,
+  type Story,
+} from './src/types.ts';
 import { fetchAllFeeds } from './server/feeds.ts';
 import {
   computeCategoryCounts,
+  createEmptySignals,
+  incrementCategorySignal,
   loadEditionFromFirestore,
+  loadSignalsFromFirestore,
   saveEditionToFirestore,
 } from './server/firestore.ts';
 import {
@@ -14,6 +26,7 @@ import {
   mergeAndDeduplicateStories,
   translateStoriesToHindi,
 } from './server/summarize.ts';
+import { synthesizeStoryAudio } from './server/tts.ts';
 
 const PORT = Number.parseInt(process.env.PORT ?? '3000', 10) || 3000;
 const ONE_HOUR_MS = 60 * 60 * 1000;
@@ -22,10 +35,23 @@ const READ_CACHE_MS = 15 * 1000;
 const MAX_TRANSLATE_IDS = 45;
 const MAX_TRANSLATION_CACHE = 2000;
 const VALID_STORY_ID = /^[a-zA-Z0-9_-]{1,128}$/;
+const VALID_CATEGORIES = new Set<Category>(CATEGORIES);
+
+// Save carries double the weight of Like (+2 vs +1); Dislike applies -1.
+const ACTION_DELTAS: Record<SignalAction, number> = {
+  like: 1,
+  unlike: -1,
+  save: 2,
+  unsave: -2,
+  dislike: -1,
+  undislike: 1,
+};
 
 let inFlightRefresh: Promise<Edition | null> | null = null;
 let memoryEdition: Edition | null = null;
+let memorySignals: CategorySignals = createEmptySignals();
 let lastFirestoreReadMs = 0;
+let lastSignalsReadMs = 0;
 let lastFailedRefreshMs = 0;
 
 const translationCache = new Map<string, { headlineHi: string; summaryHi: string }>();
@@ -54,6 +80,17 @@ function storeTranslation(id: string, value: { headlineHi: string; summaryHi: st
   translationCache.set(id, value);
 }
 
+async function getGlobalSignals(): Promise<CategorySignals> {
+  const now = Date.now();
+  if (now - lastSignalsReadMs < READ_CACHE_MS) {
+    return memorySignals;
+  }
+  const remote = await loadSignalsFromFirestore();
+  memorySignals = remote;
+  lastSignalsReadMs = now;
+  return memorySignals;
+}
+
 async function getSavedEdition(): Promise<Edition | null> {
   const now = Date.now();
   if (memoryEdition && now - lastFirestoreReadMs < READ_CACHE_MS) {
@@ -80,20 +117,24 @@ async function getSavedEdition(): Promise<Edition | null> {
 
 async function runRefresh(existing: Edition | null): Promise<Edition | null> {
   try {
-    const { items, succeededFeeds } = await fetchAllFeeds();
+    const [{ items, succeededFeeds }, globalSignals] = await Promise.all([
+      fetchAllFeeds(),
+      getGlobalSignals(),
+    ]);
+
     if (items.length === 0) {
       console.warn('[server] All RSS feeds failed or returned empty.');
       lastFailedRefreshMs = Date.now();
       return existing;
     }
 
-    const merged = mergeAndDeduplicateStories(existing?.stories ?? [], items);
+    const merged = mergeAndDeduplicateStories(existing?.stories ?? [], items, globalSignals);
     if (merged.length === 0) {
       lastFailedRefreshMs = Date.now();
       return existing;
     }
 
-    const { stories: enriched, isAiGenerated } = await enrichBatchWithGemini(merged);
+    const { stories: enriched, isAiGenerated } = await enrichBatchWithGemini(merged, globalSignals);
     const withCache = applyCachedTranslations(enriched);
     const categoryCounts = computeCategoryCounts(withCache);
     const totalCount = withCache.length;
@@ -141,7 +182,11 @@ function startSingleFlightRefresh(existing: Edition | null): Promise<Edition | n
   return inFlightRefresh;
 }
 
-function toResponse(edition: Edition, refreshing: boolean): NewsApiResponse {
+function toResponse(
+  edition: Edition,
+  refreshing: boolean,
+  globalSignals: CategorySignals,
+): NewsApiResponse {
   return {
     stories: applyCachedTranslations(edition.stories),
     updatedAt: edition.updatedAt,
@@ -149,6 +194,7 @@ function toResponse(edition: Edition, refreshing: boolean): NewsApiResponse {
     isAiGenerated: edition.isAiGenerated,
     totalCount: edition.totalCount,
     categoryCounts: edition.categoryCounts,
+    globalSignals,
   };
 }
 
@@ -158,7 +204,7 @@ async function startServer() {
   app.use(express.json({ limit: '16kb' }));
 
   app.get('/api/news', async (_req, res) => {
-    const saved = await getSavedEdition();
+    const [saved, globalSignals] = await Promise.all([getSavedEdition(), getGlobalSignals()]);
     const now = Date.now();
 
     if (!saved) {
@@ -168,7 +214,7 @@ async function startServer() {
         return;
       }
       res.setHeader('Cache-Control', 'no-store');
-      res.json(toResponse(created, false));
+      res.json(toResponse(created, false, globalSignals));
       return;
     }
 
@@ -179,19 +225,49 @@ async function startServer() {
 
     if (inFlightRefresh) {
       res.setHeader('Cache-Control', 'no-store');
-      res.json(toResponse(saved, true));
+      res.json(toResponse(saved, true, globalSignals));
       return;
     }
 
     if (isStale && !inBackoff) {
       void startSingleFlightRefresh(saved);
       res.setHeader('Cache-Control', 'no-store');
-      res.json(toResponse(saved, true));
+      res.json(toResponse(saved, true, globalSignals));
       return;
     }
 
     res.setHeader('Cache-Control', 'no-store');
-    res.json(toResponse(saved, false));
+    res.json(toResponse(saved, false, globalSignals));
+  });
+
+  app.post('/api/signal', async (req, res) => {
+    const body = req.body as { category?: unknown; action?: unknown } | undefined;
+    const category = body?.category as Category | undefined;
+    const action = body?.action as SignalAction | undefined;
+
+    if (!category || !VALID_CATEGORIES.has(category)) {
+      res.status(400).json({ error: 'Invalid category.' });
+      return;
+    }
+    if (!action || !(action in ACTION_DELTAS)) {
+      res.status(400).json({ error: 'Invalid action.' });
+      return;
+    }
+
+    const delta = ACTION_DELTAS[action];
+    const updated = await incrementCategorySignal(category, delta);
+    if (updated) {
+      memorySignals = updated;
+      lastSignalsReadMs = Date.now();
+    } else {
+      memorySignals = {
+        ...memorySignals,
+        [category]: Math.max(-100000, Math.min(100000, memorySignals[category] + delta)),
+      };
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ globalSignals: memorySignals });
   });
 
   app.post('/api/translate', async (req, res) => {
@@ -269,6 +345,69 @@ async function startServer() {
 
     res.setHeader('Cache-Control', 'no-store');
     res.json({ translations });
+  });
+
+  app.post('/api/tts', async (req, res) => {
+    const body = req.body as { id?: unknown; lang?: unknown } | undefined;
+    const id = typeof body?.id === 'string' && VALID_STORY_ID.test(body.id) ? body.id : '';
+    const lang: Language = body?.lang === 'hi' ? 'hi' : 'en';
+
+    if (!id) {
+      res.status(400).json({ error: 'Invalid story id.' });
+      return;
+    }
+
+    const edition = await getSavedEdition();
+    const story = edition?.stories.find((s) => s.id === id);
+    if (!story) {
+      res.status(404).json({ error: 'Story not found.' });
+      return;
+    }
+
+    let headline = story.headline;
+    let summary = story.summaryEn;
+
+    if (lang === 'hi') {
+      let hiHeadline = story.headlineHi;
+      let hiSummary = story.summaryHi;
+      if (!hiHeadline || (story.summaryEn && !hiSummary)) {
+        const cached = translationCache.get(story.id);
+        if (cached) {
+          hiHeadline = hiHeadline || cached.headlineHi;
+          hiSummary = hiSummary || cached.summaryHi;
+        } else {
+          const translated = await translateStoriesToHindi([story]);
+          const item = translated[story.id];
+          if (item) {
+            storeTranslation(story.id, item);
+            hiHeadline = hiHeadline || item.headlineHi;
+            hiSummary = hiSummary || item.summaryHi;
+          }
+        }
+      }
+      headline = hiHeadline || story.headline;
+      summary = hiSummary || story.summaryEn;
+    }
+
+    const audioBase64 = await synthesizeStoryAudio({
+      cacheKey: `${story.id}:${lang}`,
+      headline,
+      summary,
+      lang,
+    });
+
+    if (!audioBase64) {
+      res.status(503).json({ error: 'Audio unavailable.' });
+      return;
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      audioBase64,
+      mimeType: 'audio/wav',
+      headline,
+      summary,
+    });
   });
 
   const isProd = process.env.NODE_ENV === 'production';

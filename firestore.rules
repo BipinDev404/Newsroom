@@ -88,6 +88,33 @@ service cloud.firestore {
         && counts.Health is int && counts.Health >= 0 && counts.Health <= 120;
     }
 
+    function isValidSignals(data) {
+      return data.keys().hasAll(['World', 'India', 'Tech', 'Business', 'Science', 'Sports', 'Entertainment', 'Health', 'updatedAt'])
+        && data.keys().hasOnly(['World', 'India', 'Tech', 'Business', 'Science', 'Sports', 'Entertainment', 'Health', 'updatedAt'])
+        && data.World is int && data.World >= -100000 && data.World <= 100000
+        && data.India is int && data.India >= -100000 && data.India <= 100000
+        && data.Tech is int && data.Tech >= -100000 && data.Tech <= 100000
+        && data.Business is int && data.Business >= -100000 && data.Business <= 100000
+        && data.Science is int && data.Science >= -100000 && data.Science <= 100000
+        && data.Sports is int && data.Sports >= -100000 && data.Sports <= 100000
+        && data.Entertainment is int && data.Entertainment >= -100000 && data.Entertainment <= 100000
+        && data.Health is int && data.Health >= -100000 && data.Health <= 100000
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSignalStep() {
+      let changed = incoming().diff(existing()).affectedKeys();
+      return changed.hasOnly(['World', 'India', 'Tech', 'Business', 'Science', 'Sports', 'Entertainment', 'Health', 'updatedAt'])
+        && incoming().World - existing().World >= -2 && incoming().World - existing().World <= 2
+        && incoming().India - existing().India >= -2 && incoming().India - existing().India <= 2
+        && incoming().Tech - existing().Tech >= -2 && incoming().Tech - existing().Tech <= 2
+        && incoming().Business - existing().Business >= -2 && incoming().Business - existing().Business <= 2
+        && incoming().Science - existing().Science >= -2 && incoming().Science - existing().Science <= 2
+        && incoming().Sports - existing().Sports >= -2 && incoming().Sports - existing().Sports <= 2
+        && incoming().Entertainment - existing().Entertainment >= -2 && incoming().Entertainment - existing().Entertainment <= 2
+        && incoming().Health - existing().Health >= -2 && incoming().Health - existing().Health <= 2;
+    }
+
     function isValidMeta(data) {
       return data.keys().hasAll([
           'updatedAt',
@@ -140,9 +167,8 @@ service cloud.firestore {
         || (existing().isAiGenerated == false && request.time > existing().updatedAt + duration.value(1, 'm'));
     }
 
-    // Edition metadata and per-category shards (up to 120 stories per category).
     match /editions/{editionId} {
-      allow get: if editionId == 'meta' || isValidShardId(editionId) || editionId == 'latest';
+      allow get: if editionId == 'meta' || editionId == 'signals' || isValidShardId(editionId) || editionId == 'latest';
       allow list: if false;
       allow delete: if false;
 
@@ -150,6 +176,18 @@ service cloud.firestore {
         editionId == 'meta'
         && isValidMeta(incoming())
         && incoming().updatedAt == request.time
+      ) || (
+        editionId == 'signals'
+        && isValidSignals(incoming())
+        && incoming().updatedAt == request.time
+        && incoming().World >= -2 && incoming().World <= 2
+        && incoming().India >= -2 && incoming().India <= 2
+        && incoming().Tech >= -2 && incoming().Tech <= 2
+        && incoming().Business >= -2 && incoming().Business <= 2
+        && incoming().Science >= -2 && incoming().Science <= 2
+        && incoming().Sports >= -2 && incoming().Sports <= 2
+        && incoming().Entertainment >= -2 && incoming().Entertainment <= 2
+        && incoming().Health >= -2 && incoming().Health <= 2
       ) || (
         isValidShardId(editionId)
         && isValidShard(editionId, incoming())
@@ -169,6 +207,11 @@ service cloud.firestore {
           'categoryCounts'
         ])
         && canWriteByThrottle()
+      ) || (
+        editionId == 'signals'
+        && isValidSignals(incoming())
+        && incoming().updatedAt == request.time
+        && isValidSignalStep()
       ) || (
         isValidShardId(editionId)
         && isValidShard(editionId, incoming())

@@ -5,67 +5,52 @@
       "description": "Metadata for the sharded daily Newsroom edition.",
       "type": "object",
       "properties": {
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server timestamp when this edition was refreshed."
-        },
-        "isAiGenerated": {
-          "type": "boolean",
-          "description": "Whether Gemini Flash summarization succeeded during the last refresh."
-        },
-        "feedCount": {
-          "type": "integer",
-          "description": "Number of RSS feeds that succeeded during the last refresh."
-        },
-        "fetchedCount": {
-          "type": "integer",
-          "description": "Total raw RSS items fetched during the last refresh."
-        },
-        "totalCount": {
-          "type": "integer",
-          "description": "Total deduplicated stories stored across all category shards in the last 24 hours."
-        },
-        "categoryCounts": {
-          "type": "object",
-          "description": "Per-category story counts stored across category shards."
-        }
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "isAiGenerated": { "type": "boolean" },
+        "feedCount": { "type": "integer" },
+        "fetchedCount": { "type": "integer" },
+        "totalCount": { "type": "integer" },
+        "categoryCounts": { "type": "object" }
       },
       "required": ["updatedAt", "isAiGenerated", "feedCount", "fetchedCount", "totalCount", "categoryCounts"]
     },
     "CategoryShard": {
       "title": "CategoryShard",
-      "description": "Up to 100 deduplicated stories for a single news category over the last 24 hours.",
+      "description": "Up to 120 deduplicated stories for a single news category.",
       "type": "object",
       "properties": {
         "category": {
           "type": "string",
-          "enum": ["World", "India", "Tech", "Business", "Science", "Sports", "Entertainment", "Health"],
-          "description": "Category key for this shard."
+          "enum": ["World", "India", "Tech", "Business", "Science", "Sports", "Entertainment", "Health"]
         },
-        "stories": {
-          "type": "array",
-          "description": "Up to 100 stories belonging to this category."
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Server timestamp when this shard was saved."
-        },
-        "isAiGenerated": {
-          "type": "boolean",
-          "description": "Whether AI summaries were generated in this refresh."
-        }
+        "stories": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "isAiGenerated": { "type": "boolean" }
       },
       "required": ["category", "stories", "updatedAt", "isAiGenerated"]
+    },
+    "CategorySignals": {
+      "title": "CategorySignals",
+      "description": "Aggregated category preference weights from like (+1), save (+2), and dislike (-1) actions.",
+      "type": "object",
+      "properties": {
+        "World": { "type": "integer" },
+        "India": { "type": "integer" },
+        "Tech": { "type": "integer" },
+        "Business": { "type": "integer" },
+        "Science": { "type": "integer" },
+        "Sports": { "type": "integer" },
+        "Entertainment": { "type": "integer" },
+        "Health": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["World", "India", "Tech", "Business", "Science", "Sports", "Entertainment", "Health", "updatedAt"]
     }
   },
   "firestore": {
     "/editions/{editionId}": {
-      "schema": {
-        "$ref": "#/entities/CategoryShard"
-      },
-      "description": "Stores 'meta' (EditionMeta) and 'cat_<Category>' shards (CategoryShard) for up to 800 daily stories."
+      "schema": { "$ref": "#/entities/CategoryShard" },
+      "description": "Stores 'meta', 'signals', and 'cat_<Category>' shards."
     }
   }
 }

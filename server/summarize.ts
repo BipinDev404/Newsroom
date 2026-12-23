@@ -1,6 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
 import crypto from 'node:crypto';
-import { CATEGORIES, type Category, type Story } from '../src/types.ts';
+import { CATEGORIES, type Category, type CategorySignals, type Story } from '../src/types.ts';
 import type { RawFeedItem } from './feeds.ts';
 
 const MAX_STORIES_PER_CATEGORY = 100;
@@ -107,9 +107,31 @@ function truncateTwoSentences(text: string, maxChars = 240): string {
   return candidate.slice(0, maxChars).replace(/\s+\S*$/, '').trim() + '…';
 }
 
+function computeCategoryCaps(globalSignals?: CategorySignals): Record<Category, number> {
+  const caps: Record<Category, number> = {
+    World: MAX_STORIES_PER_CATEGORY,
+    India: MAX_STORIES_PER_CATEGORY,
+    Tech: MAX_STORIES_PER_CATEGORY,
+    Business: MAX_STORIES_PER_CATEGORY,
+    Science: MAX_STORIES_PER_CATEGORY,
+    Sports: MAX_STORIES_PER_CATEGORY,
+    Entertainment: MAX_STORIES_PER_CATEGORY,
+    Health: MAX_STORIES_PER_CATEGORY,
+  };
+  if (!globalSignals) return caps;
+  for (const cat of CATEGORIES) {
+    const signal = globalSignals[cat] ?? 0;
+    // Boost positive categories up to 120; gently shrink disliked categories down to a minimum of 25.
+    const adjusted = MAX_STORIES_PER_CATEGORY + Math.round(signal * 4);
+    caps[cat] = Math.max(25, Math.min(120, adjusted));
+  }
+  return caps;
+}
+
 export function mergeAndDeduplicateStories(
   existingStories: Story[],
   rawItems: RawFeedItem[],
+  globalSignals?: CategorySignals,
 ): Story[] {
   const cutoffMs = Date.now() - RETENTION_WINDOW_MS;
   const seenUrls = new Set<string>();
@@ -179,13 +201,14 @@ export function mergeAndDeduplicateStories(
     Health: 0,
   };
 
+  const categoryCaps = computeCategoryCaps(globalSignals);
   const result: Story[] = [];
 
   for (const story of combined) {
     const canonUrl = canonicalizeUrl(story.url);
     if (seenUrls.has(canonUrl)) continue;
     const cat: Category = VALID_CATEGORIES.has(story.category) ? story.category : 'World';
-    if (bucketCount[cat] >= MAX_STORIES_PER_CATEGORY) continue;
+    if (bucketCount[cat] >= categoryCaps[cat]) continue;
 
     const tokens = toTokenSet(story.headline);
     if (tokens.size >= 3 && seenTokensByCat[cat].some((existing) => isNearDuplicate(existing, tokens))) {
@@ -203,7 +226,7 @@ export function mergeAndDeduplicateStories(
   return result;
 }
 
-function selectBatchForGemini(stories: Story[]): Story[] {
+function selectBatchForGemini(stories: Story[], globalSignals?: CategorySignals): Story[] {
   const byCategory: Record<Category, Story[]> = {
     World: [],
     India: [],
@@ -221,13 +244,21 @@ function selectBatchForGemini(stories: Story[]): Story[] {
     }
   }
 
+  // Prioritize categories with higher engagement signals (like +1, save +2, dislike -1).
+  const orderedCategories = [...CATEGORIES].sort(
+    (a, b) => (globalSignals?.[b] ?? 0) - (globalSignals?.[a] ?? 0),
+  );
+
   const picked: Story[] = [];
   const pickedIds = new Set<string>();
   let round = 0;
 
   while (picked.length < GEMINI_BATCH_SIZE) {
     let added = false;
-    for (const cat of CATEGORIES) {
+    for (const cat of orderedCategories) {
+      const score = globalSignals?.[cat] ?? 0;
+      // Skip heavily disliked categories after the first 2 stories so favored categories receive more summaries.
+      if (score < -2 && round >= 2) continue;
       const candidate = byCategory[cat][round];
       if (candidate && !pickedIds.has(candidate.id)) {
         picked.push(candidate);
@@ -243,11 +274,14 @@ function selectBatchForGemini(stories: Story[]): Story[] {
   return picked;
 }
 
-export async function enrichBatchWithGemini(stories: Story[]): Promise<{
+export async function enrichBatchWithGemini(
+  stories: Story[],
+  globalSignals?: CategorySignals,
+): Promise<{
   stories: Story[];
   isAiGenerated: boolean;
 }> {
-  const batch = selectBatchForGemini(stories);
+  const batch = selectBatchForGemini(stories, globalSignals);
   if (batch.length === 0) {
     return { stories, isAiGenerated: true };
   }

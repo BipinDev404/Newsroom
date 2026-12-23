@@ -5,8 +5,9 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { doc, getDoc } from 'firebase/firestore';
-import { Bookmark, Search, ThumbsDown, ThumbsUp, X } from 'lucide-react';
+import { Bookmark, Headphones, Search, ThumbsDown, ThumbsUp, X } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from './firebase';
+import { AudioBar, type ListenCategory } from './components/AudioBar';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import {
   buildPreferenceProfile,
@@ -21,12 +22,32 @@ import {
   type StorySnapshot,
   type VotesMap,
 } from './lib/personalize';
-import { CATEGORIES, type Category, type Language, type NewsApiResponse, type Story, type TabFilter } from './types';
+import {
+  CATEGORIES,
+  type Category,
+  type CategorySignals,
+  type Language,
+  type NewsApiResponse,
+  type SignalAction,
+  type Story,
+  type TabFilter,
+} from './types';
 
 type ExtendedTab = TabFilter | 'Saved';
 
 const TABS: ExtendedTab[] = ['All', ...CATEGORIES, 'Saved'];
 const PAGE_SIZE = 35;
+
+const EMPTY_SIGNALS: CategorySignals = {
+  World: 0,
+  India: 0,
+  Tech: 0,
+  Business: 0,
+  Science: 0,
+  Sports: 0,
+  Entertainment: 0,
+  Health: 0,
+};
 
 const LABELS = {
   en: {
@@ -38,6 +59,7 @@ const LABELS = {
     openSearch: 'Search',
     closeSearch: 'Close search',
     clearSearch: 'Clear',
+    listen: 'Listen',
     original: 'Original',
     like: 'Like',
     dislike: 'Dislike',
@@ -82,6 +104,7 @@ const LABELS = {
     openSearch: 'खोजें',
     closeSearch: 'खोज बंद करें',
     clearSearch: 'हटाएं',
+    listen: 'सुनें',
     original: 'मूल लेख',
     like: 'पसंद',
     dislike: 'नापसंद',
@@ -302,6 +325,7 @@ function StoryBlock({
 
 function NewsroomApp() {
   const [stories, setStories] = useState<Story[]>([]);
+  const [globalSignals, setGlobalSignals] = useState<CategorySignals>(EMPTY_SIGNALS);
   const [updatedAt, setUpdatedAt] = useState<string>('');
   const [refreshing, setRefreshing] = useState(false);
   const [translating, setTranslating] = useState(false);
@@ -310,6 +334,8 @@ function NewsroomApp() {
   const [tab, setTab] = useState<ExtendedTab>('All');
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [listenOpen, setListenOpen] = useState(false);
+  const [listenCategory, setListenCategory] = useState<ListenCategory | null>(null);
   const [lang, setLang] = useState<Language>(() => {
     try {
       return window.localStorage.getItem('newsroom-lang') === 'hi' ? 'hi' : 'en';
@@ -331,8 +357,25 @@ function NewsroomApp() {
   const inFlightTranslateRef = useRef(false);
 
   const copy = LABELS[lang];
-
   const savedIds = useMemo(() => new Set(savedStories.map((s) => s.id)), [savedStories]);
+
+  const sendSignalToFirestore = (category: Category, action: SignalAction) => {
+    void fetch('/api/signal', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ category, action }),
+    })
+      .then(async (res) => {
+        if (!res.ok) return;
+        const data = (await res.json()) as { globalSignals?: CategorySignals };
+        if (data.globalSignals) {
+          setGlobalSignals(data.globalSignals);
+        }
+      })
+      .catch(() => {
+        // Keep local preference updates even if offline.
+      });
+  };
 
   const handleLangChange = (next: Language) => {
     setLang(next);
@@ -365,13 +408,19 @@ function NewsroomApp() {
 
   const handleLike = (story: Story) => {
     setVotes((prev) => {
+      const current = prev[story.id];
       const next = { ...prev };
-      if (next[story.id] === 'like') {
+      if (current === 'like') {
         delete next[story.id];
         recordSignal(story, null);
+        sendSignalToFirestore(story.category, 'unlike');
       } else {
+        if (current === 'dislike') {
+          sendSignalToFirestore(story.category, 'undislike');
+        }
         next[story.id] = 'like';
         recordSignal(story, 1);
+        sendSignalToFirestore(story.category, 'like');
       }
       saveVotes(next);
       return next;
@@ -380,13 +429,19 @@ function NewsroomApp() {
 
   const handleDislike = (story: Story) => {
     setVotes((prev) => {
+      const current = prev[story.id];
       const next = { ...prev };
-      if (next[story.id] === 'dislike') {
+      if (current === 'dislike') {
         delete next[story.id];
         recordSignal(story, null);
+        sendSignalToFirestore(story.category, 'undislike');
       } else {
+        if (current === 'like') {
+          sendSignalToFirestore(story.category, 'unlike');
+        }
         next[story.id] = 'dislike';
         recordSignal(story, -1);
+        sendSignalToFirestore(story.category, 'dislike');
       }
       saveVotes(next);
       return next;
@@ -414,16 +469,27 @@ function NewsroomApp() {
             ...prev,
           ];
       saveSavedStories(next);
+      sendSignalToFirestore(story.category, exists ? 'unsave' : 'save');
       return next;
     });
   };
 
   const toggleSearch = () => {
     setSearchOpen((prev) => {
-      if (prev) {
-        setQuery('');
-      }
+      if (prev) setQuery('');
       return !prev;
+    });
+  };
+
+  const toggleListen = () => {
+    setListenOpen((prev) => {
+      if (prev) {
+        setListenCategory(null);
+        return false;
+      }
+      // Always ask which category first when opening Listen.
+      setListenCategory(null);
+      return true;
     });
   };
 
@@ -452,6 +518,9 @@ function NewsroomApp() {
       }
       const data = (await response.json()) as NewsApiResponse;
       setStories(Array.isArray(data.stories) ? data.stories : []);
+      if (data.globalSignals) {
+        setGlobalSignals(data.globalSignals);
+      }
       setUpdatedAt(data.updatedAt || '');
       setRefreshing(Boolean(data.refreshing));
       setError(false);
@@ -518,6 +587,25 @@ function NewsroomApp() {
     [votes, savedStories, signals, storiesById],
   );
 
+  const rankStories = (list: Story[], applyHideDisliked: boolean): Story[] => {
+    const base = applyHideDisliked ? list.filter((s) => votes[s.id] !== 'dislike') : list;
+    const scored = base.map((story) => ({
+      story,
+      score: scoreStory(story, profile, globalSignals),
+    }));
+
+    let eligible = scored;
+    if (profile.hasSignals && applyHideDisliked) {
+      const nonDislikedTypes = scored.filter((entry) => entry.score > -4.5);
+      if (nonDislikedTypes.length >= 12) {
+        eligible = nonDislikedTypes;
+      }
+    }
+
+    eligible.sort((a, b) => b.score - a.score);
+    return eligible.map((entry) => entry.story);
+  };
+
   const filteredStories = useMemo(() => {
     const normalizedQuery = query.trim().toLowerCase();
 
@@ -548,8 +636,6 @@ function NewsroomApp() {
 
     const baseFiltered = stories.filter((story) => {
       if (tab !== 'All' && story.category !== tab) return false;
-      // Hide explicitly disliked stories from regular feeds unless searching.
-      if (!normalizedQuery && votes[story.id] === 'dislike') return false;
       if (!normalizedQuery) return true;
       return (
         story.headline.toLowerCase().includes(normalizedQuery) ||
@@ -562,23 +648,32 @@ function NewsroomApp() {
       );
     });
 
-    const scored = baseFiltered.map((story) => ({
-      story,
-      score: scoreStory(story, profile),
-    }));
+    return rankStories(baseFiltered, !normalizedQuery);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stories, savedStories, tab, query, votes, profile, globalSignals]);
 
-    // When the user has preference signals, filter out strongly disliked types unless too few remain.
-    let eligible = scored;
-    if (profile.hasSignals && !normalizedQuery) {
-      const nonDislikedTypes = scored.filter((entry) => entry.score > -4.5);
-      if (nonDislikedTypes.length >= 12) {
-        eligible = nonDislikedTypes;
-      }
+  const listenQueue = useMemo(() => {
+    if (!listenCategory) return [];
+    if (listenCategory === 'Saved') {
+      return savedStories.map((snap) => ({
+        id: snap.id,
+        headline: snap.headline,
+        headlineHi: snap.headlineHi,
+        summaryEn: snap.summaryEn,
+        summaryHi: snap.summaryHi,
+        source: snap.source,
+        url: snap.url,
+        publishedAt: snap.publishedAt,
+        category: snap.category,
+      }));
     }
-
-    eligible.sort((a, b) => b.score - a.score);
-    return eligible.map((entry) => entry.story);
-  }, [stories, savedStories, tab, query, votes, profile]);
+    const base =
+      listenCategory === 'All'
+        ? stories
+        : stories.filter((story) => story.category === listenCategory);
+    return rankStories(base, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [listenCategory, stories, savedStories, votes, profile, globalSignals]);
 
   const visibleStories = useMemo(
     () => filteredStories.slice(0, visibleCount),
@@ -587,7 +682,6 @@ function NewsroomApp() {
 
   const hasMore = visibleStories.length < filteredStories.length;
 
-  // Automatically load more stories as the user scrolls near the bottom.
   useEffect(() => {
     const sentinel = sentinelRef.current;
     if (!sentinel || !hasMore || loading) return;
@@ -605,7 +699,6 @@ function NewsroomApp() {
     return () => observer.disconnect();
   }, [hasMore, loading, visibleStories.length]);
 
-  // Translate currently visible stories into Hindi on demand whenever Hindi mode is active.
   useEffect(() => {
     if (lang !== 'hi' || loading || inFlightTranslateRef.current) return;
 
@@ -694,7 +787,7 @@ function NewsroomApp() {
               Newsroom
             </h1>
 
-            <div className="flex items-center gap-4 shrink-0">
+            <div className="flex items-center gap-3 sm:gap-4 shrink-0">
               <div className="flex items-center gap-2 text-sm whitespace-nowrap">
                 <button
                   type="button"
@@ -727,9 +820,25 @@ function NewsroomApp() {
 
               <button
                 type="button"
+                onClick={toggleListen}
+                aria-expanded={listenOpen}
+                aria-label={copy.listen}
+                title={copy.listen}
+                className={
+                  listenOpen
+                    ? 'flex h-9 w-9 items-center justify-center text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400'
+                    : 'flex h-9 w-9 items-center justify-center text-neutral-700 hover:text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-300 dark:hover:text-blue-400 dark:focus-visible:outline-blue-400'
+                }
+              >
+                <Headphones size={20} strokeWidth={1.75} />
+              </button>
+
+              <button
+                type="button"
                 onClick={toggleSearch}
                 aria-expanded={searchOpen}
                 aria-label={searchOpen ? copy.closeSearch : copy.openSearch}
+                title={searchOpen ? copy.closeSearch : copy.openSearch}
                 className={
                   searchOpen
                     ? 'flex h-9 w-9 items-center justify-center text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400'
@@ -779,6 +888,21 @@ function NewsroomApp() {
             </div>
           )}
         </header>
+
+        <AudioBar
+          lang={lang}
+          listenOpen={listenOpen}
+          listenCategory={listenCategory}
+          queue={listenQueue}
+          hasSaved={savedStories.length > 0}
+          tabLabels={copy.tabs}
+          onSelectCategory={(cat) => setListenCategory(cat)}
+          onChangeCategory={() => setListenCategory(null)}
+          onClose={() => {
+            setListenOpen(false);
+            setListenCategory(null);
+          }}
+        />
 
         <nav
           aria-label={lang === 'hi' ? 'श्रेणियाँ' : 'Categories'}

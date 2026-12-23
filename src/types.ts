@@ -15,6 +15,8 @@ export type TabFilter = 'All' | Category;
 
 export type Language = 'en' | 'hi';
 
+export type SignalAction = 'like' | 'unlike' | 'dislike' | 'undislike' | 'save' | 'unsave';
+
 export interface Story {
   id: string;
   headline: string;
@@ -29,6 +31,8 @@ export interface Story {
 }
 
 export type CategoryCounts = Record<Category, number>;
+
+export type CategorySignals = Record<Category, number>;
 
 export interface Edition {
   stories: Story[];
@@ -48,4 +52,5 @@ export interface NewsApiResponse {
   isAiGenerated: boolean;
   totalCount: number;
   categoryCounts: CategoryCounts;
+  globalSignals: CategorySignals;
 }
