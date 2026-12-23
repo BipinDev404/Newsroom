@@ -26,7 +26,7 @@ import {
   mergeAndDeduplicateStories,
   translateStoriesToHindi,
 } from './server/summarize.ts';
-import { synthesizeStoryAudio } from './server/tts.ts';
+import { resolveVoice, synthesizeStoryAudio } from './server/tts.ts';
 
 const PORT = Number.parseInt(process.env.PORT ?? '3000', 10) || 3000;
 const ONE_HOUR_MS = 60 * 60 * 1000;
@@ -348,9 +348,10 @@ async function startServer() {
   });
 
   app.post('/api/tts', async (req, res) => {
-    const body = req.body as { id?: unknown; lang?: unknown } | undefined;
+    const body = req.body as { id?: unknown; lang?: unknown; voice?: unknown } | undefined;
     const id = typeof body?.id === 'string' && VALID_STORY_ID.test(body.id) ? body.id : '';
     const lang: Language = body?.lang === 'hi' ? 'hi' : 'en';
+    const voice = resolveVoice(body?.voice, lang);
 
     if (!id) {
       res.status(400).json({ error: 'Invalid story id.' });
@@ -389,22 +390,28 @@ async function startServer() {
       summary = hiSummary || story.summaryEn;
     }
 
-    const audioBase64 = await synthesizeStoryAudio({
-      cacheKey: `${story.id}:${lang}`,
+    const synthesized = await synthesizeStoryAudio({
+      storyId: story.id,
       headline,
       summary,
       lang,
+      voice,
     });
 
-    if (!audioBase64) {
-      res.status(503).json({ error: 'Audio unavailable.' });
+    if (!synthesized.ok) {
+      if (synthesized.rateLimited) {
+        res.status(429).json({ error: 'Audio rate limit reached.' });
+      } else {
+        res.status(503).json({ error: 'Audio unavailable.' });
+      }
       return;
     }
 
     res.setHeader('Cache-Control', 'no-store');
     res.json({
-      audioBase64,
+      audioBase64: synthesized.audioBase64,
       mimeType: 'audio/wav',
+      voice: synthesized.voice,
       headline,
       summary,
     });

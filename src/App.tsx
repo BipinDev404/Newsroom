@@ -1044,6 +1044,11 @@ function NewsroomApp() {
           queue={listenQueue}
           hasSaved={savedStories.length > 0}
           tabLabels={copy.tabs}
+          votes={votes}
+          savedIds={savedIds}
+          onLike={handleLike}
+          onDislike={handleDislike}
+          onToggleSave={handleToggleSave}
           onSelectCategory={(cat) => setListenCategory(cat)}
           onChangeCategory={() => setListenCategory(null)}
           onClose={() => {
