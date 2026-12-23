@@ -58,6 +58,9 @@ interface AudioBarProps {
   onSelectCategory: (cat: ListenCategory) => void;
   onChangeCategory: () => void;
   onClose: () => void;
+  startStoryId?: string | null;
+  playToken?: number;
+  onActiveStoryChange?: (storyId: string | null) => void;
 }
 
 const COPY = {
@@ -166,6 +169,9 @@ export function AudioBar({
   onSelectCategory,
   onChangeCategory,
   onClose,
+  startStoryId = null,
+  playToken = 0,
+  onActiveStoryChange,
 }: AudioBarProps) {
   const [index, setIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -184,6 +190,7 @@ export function AudioBar({
   const blobCacheRef = useRef<Map<string, { url: string; headline: string }>>(new Map());
   const inFlightRef = useRef<Map<string, Promise<{ url: string; headline: string } | null>>>(new Map());
   const activeRunIdRef = useRef(0);
+  const ttsCooldownUntilRef = useRef(0);
 
   const copy = COPY[lang];
   const currentStory = listenCategory ? (queue[index] ?? null) : null;
@@ -232,11 +239,22 @@ export function AudioBar({
       setFinished(false);
       setIndex(0);
       setDisplayHeadline('');
+      onActiveStoryChange?.(null);
       return;
     }
-    setIndex(0);
+    const targetIdx = startStoryId ? queue.findIndex((s) => s.id === startStoryId) : -1;
+    setIndex(targetIdx >= 0 ? targetIdx : 0);
     setFinished(false);
-  }, [listenOpen, listenCategory]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [listenOpen, listenCategory, startStoryId, playToken]);
+
+  useEffect(() => {
+    if (!listenOpen || !listenCategory) {
+      onActiveStoryChange?.(null);
+      return;
+    }
+    onActiveStoryChange?.(currentStory?.id ?? null);
+  }, [listenOpen, listenCategory, currentStory?.id, onActiveStoryChange]);
 
   const handleSpeedChange = (nextSpeed: number) => {
     setSpeed(nextSpeed);
@@ -268,6 +286,10 @@ export function AudioBar({
     const existing = inFlightRef.current.get(key);
     if (existing) return existing;
 
+    if (Date.now() < ttsCooldownUntilRef.current) {
+      return null;
+    }
+
     const promise = (async () => {
       try {
         const res = await fetch('/api/tts', {
@@ -275,6 +297,10 @@ export function AudioBar({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ id: story.id, lang: clipLang, voice: clipVoice }),
         });
+        if (res.status === 429) {
+          ttsCooldownUntilRef.current = Date.now() + 60 * 1000;
+          return null;
+        }
         if (!res.ok) return null;
         const data = (await res.json()) as {
           audioBase64?: string;
@@ -384,11 +410,6 @@ export function AudioBar({
     void (async () => {
       const clip = await fetchClip(currentStory, lang, activeVoice);
       if (activeRunIdRef.current !== runId) return;
-
-      const nextStory = queue[index + 1];
-      if (nextStory) {
-        void fetchClip(nextStory, lang, activeVoice);
-      }
 
       if (!clip) {
         speakFallback(currentStory, lang, runId);
@@ -573,15 +594,21 @@ export function AudioBar({
                 </>
               )}
               <span aria-hidden="true">·</span>
-              <span>
-                {isLoading
-                  ? copy.loadingAudio
-                  : finished
+              {isLoading ? (
+                <span
+                  role="status"
+                  aria-label={copy.loadingAudio}
+                  className="inline-block h-3 w-3 animate-spin rounded-full border-2 border-neutral-300 border-t-blue-700 dark:border-neutral-700 dark:border-t-blue-400"
+                />
+              ) : (
+                <span>
+                  {finished
                     ? copy.finished
                     : isPlaying
                       ? copy.playing
                       : copy.paused}
-              </span>
+                </span>
+              )}
             </div>
 
             <div className="flex items-center gap-3 shrink-0">

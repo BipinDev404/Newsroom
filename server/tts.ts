@@ -21,15 +21,33 @@ export const DEFAULT_VOICE_BY_LANG: Record<Language, TtsVoice> = {
 };
 
 const VOICE_SET = new Set<string>(ALLOWED_VOICES);
-const MAX_AUDIO_CACHE = 50;
-const RATE_LIMIT_COOLDOWN_MS = 5 * 60 * 1000;
+const TTS_MODELS = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'] as const;
+const MAX_AUDIO_CACHE = 80;
+const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 10 * 60 * 1000;
+const MAX_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+
 const audioCache = new Map<string, string>();
 const inFlightTts = new Map<string, Promise<TtsResult>>();
-let rateLimitedUntilMs = 0;
+const modelCooldownUntil = new Map<string, number>();
 
 export type TtsResult =
   | { ok: true; audioBase64: string; voice: TtsVoice }
   | { ok: false; rateLimited: boolean };
+
+function parseRetryDelayMs(message: string): number {
+  const match = message.match(/retry in\s+(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+(?:\.\d+)?)s)?/i);
+  if (!match || (!match[1] && !match[2] && !match[3])) {
+    return DEFAULT_RATE_LIMIT_COOLDOWN_MS;
+  }
+  const hours = match[1] ? Number(match[1]) : 0;
+  const minutes = match[2] ? Number(match[2]) : 0;
+  const seconds = match[3] ? Number(match[3]) : 0;
+  const totalMs = Math.ceil((hours * 3600 + minutes * 60 + seconds) * 1000);
+  if (!Number.isFinite(totalMs) || totalMs <= 0) {
+    return DEFAULT_RATE_LIMIT_COOLDOWN_MS;
+  }
+  return Math.min(totalMs, MAX_COOLDOWN_MS);
+}
 
 export function resolveVoice(raw: unknown, lang: Language): TtsVoice {
   if (typeof raw === 'string' && VOICE_SET.has(raw)) {
@@ -81,13 +99,17 @@ export async function synthesizeStoryAudio(input: {
   const cached = audioCache.get(cacheKey);
   if (cached) return { ok: true, audioBase64: cached, voice };
 
-  if (Date.now() < rateLimitedUntilMs) {
-    return { ok: false, rateLimited: true };
-  }
-
   const existing = inFlightTts.get(cacheKey);
   if (existing) {
     return existing;
+  }
+
+  const now = Date.now();
+  const availableModels = TTS_MODELS.filter(
+    (model) => now >= (modelCooldownUntil.get(model) ?? 0),
+  );
+  if (availableModels.length === 0) {
+    return { ok: false, rateLimited: true };
   }
 
   const task = (async (): Promise<TtsResult> => {
@@ -104,54 +126,58 @@ export async function synthesizeStoryAudio(input: {
         ? 'Warm, natural, relaxed human speaker reading everyday Hindi clearly and smoothly. Conversational pace, soft natural pauses between sentences, gentle intonation. Simple and pleasant to listen to, never stiff or robotic.'
         : 'Warm, natural, relaxed human speaker reading simple English news clearly and smoothly. Friendly conversational pace, soft natural pauses between sentences, gentle intonation. Easy and pleasant to listen to, never stiff or robotic.';
 
-    try {
-      const interaction = await audioAi.interactions.create(
-        {
-          model: 'gemini-3.8-flash-lite-tts',
-          input: [
-            {
-              type: 'text',
-              text: script,
-              annotations: [
+    let sawRateLimit = false;
+
+    for (const model of availableModels) {
+      try {
+        const interaction = await audioAi.interactions.create(
+          {
+            model,
+            input: [
+              {
+                type: 'text',
+                text: script,
+                annotations: [
+                  {
+                    type: 'speech_metadata',
+                    style: stylePrompt,
+                  },
+                ],
+              },
+            ],
+            response_format: { type: 'audio' },
+            generation_config: {
+              speech_config: [
                 {
-                  type: 'speech_metadata',
-                  style: stylePrompt,
+                  language: input.lang === 'hi' ? 'hi-IN' : 'en-US',
+                  voice,
                 },
               ],
             },
-          ],
-          response_format: { type: 'audio' },
-          generation_config: {
-            speech_config: [
-              {
-                language: input.lang === 'hi' ? 'hi-IN' : 'en-US',
-                voice,
-              },
-            ],
+            store: false,
           },
-          store: false,
-        },
-        { maxRetries: 0, timeout: 15000 },
-      );
+          { maxRetries: 0, timeout: 15000 },
+        );
 
-      const base64Data = interaction.output_audio?.data;
-      if (!base64Data) {
-        console.warn('[tts] Empty audio response returned.');
-        return { ok: false, rateLimited: false };
+        const base64Data = interaction.output_audio?.data;
+        if (base64Data) {
+          cacheAudio(cacheKey, base64Data);
+          return { ok: true, audioBase64: base64Data, voice };
+        }
+      } catch (error) {
+        const status = (error as { status?: number })?.status;
+        const msg = error instanceof Error ? error.message : String(error);
+        const isRateLimited = status === 429 || /429|rate limit|too_many_requests/i.test(msg);
+        if (isRateLimited) {
+          sawRateLimit = true;
+          modelCooldownUntil.set(model, Date.now() + parseRetryDelayMs(msg));
+          continue;
+        }
+        console.warn(`[tts] ${model} failed:`, msg);
       }
-
-      cacheAudio(cacheKey, base64Data);
-      return { ok: true, audioBase64: base64Data, voice };
-    } catch (error) {
-      const status = (error as { status?: number })?.status;
-      const msg = error instanceof Error ? error.message : String(error);
-      const isRateLimited = status === 429 || /429|rate limit|too_many_requests/i.test(msg);
-      if (isRateLimited) {
-        rateLimitedUntilMs = Date.now() + RATE_LIMIT_COOLDOWN_MS;
-      }
-      console.warn('[tts] Synthesis failed:', msg);
-      return { ok: false, rateLimited: isRateLimited };
     }
+
+    return { ok: false, rateLimited: sawRateLimit };
   })().finally(() => {
     inFlightTts.delete(cacheKey);
   });

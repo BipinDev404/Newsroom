@@ -5,7 +5,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { doc, getDoc } from 'firebase/firestore';
-import { Bookmark, Headphones, Search, ThumbsDown, ThumbsUp, X } from 'lucide-react';
+import { Bookmark, Headphones, Languages, Play, Search, ThumbsDown, ThumbsUp, X } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import { AudioBar, type ListenCategory } from './components/AudioBar';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -71,6 +71,10 @@ const LABELS = {
     empty: 'No matching stories.',
     emptySaved: 'No saved stories yet.',
     loadMore: 'Load more',
+    switchLang: 'Switch to Hindi',
+    translateStory: 'Translate to Hindi',
+    showEnglish: 'Show English',
+    playStory: 'Play audio',
     aiNote: 'Summaries are written by AI.',
     tabs: {
       All: 'All',
@@ -116,6 +120,10 @@ const LABELS = {
     empty: 'कोई मेल खाने वाला समाचार नहीं मिला।',
     emptySaved: 'अभी कोई समाचार सहेजा नहीं गया है।',
     loadMore: 'और दिखाएं',
+    switchLang: 'Switch to English',
+    translateStory: 'हिंदी में अनुवाद करें',
+    showEnglish: 'अंग्रेज़ी दिखाएं',
+    playStory: 'ऑडियो सुनें',
     aiNote: 'सारांश AI द्वारा लिखे गए हैं।',
     tabs: {
       All: 'सभी',
@@ -193,28 +201,50 @@ function getSummary(story: Story, lang: Language): string {
   return story.summaryEn;
 }
 
+function Spinner({ size = 'md', label }: { size?: 'xs' | 'sm' | 'md'; label?: string }) {
+  const dims = size === 'xs' ? 'h-3.5 w-3.5' : size === 'sm' ? 'h-4 w-4' : 'h-6 w-6';
+  return (
+    <span
+      role="status"
+      aria-label={label || 'Loading'}
+      className={`inline-block ${dims} animate-spin rounded-full border-2 border-neutral-300 border-t-blue-700 dark:border-neutral-700 dark:border-t-blue-400`}
+    />
+  );
+}
+
 function StoryBlock({
   story,
-  lang,
+  uiLang,
+  displayLang,
   vote,
   isSaved,
+  isTranslating,
+  isAudioActive,
   onLike,
   onDislike,
   onToggleSave,
+  onTranslateCard,
+  onPlayCard,
 }: {
   story: Story;
-  lang: Language;
+  uiLang: Language;
+  displayLang: Language;
   vote: 'like' | 'dislike' | undefined;
   isSaved: boolean;
+  isTranslating: boolean;
+  isAudioActive: boolean;
   onLike: (story: Story) => void;
   onDislike: (story: Story) => void;
   onToggleSave: (story: Story) => void;
+  onTranslateCard: (story: Story) => void;
+  onPlayCard: (story: Story) => void;
 }) {
-  const copy = LABELS[lang];
-  const headline = getHeadline(story, lang);
-  const summary = getSummary(story, lang);
+  const copy = LABELS[uiLang];
+  const headline = getHeadline(story, displayLang);
+  const summary = getSummary(story, displayLang);
   const safeUrl = getSafeHref(story.url);
-  const timeText = formatRelativeTime(story.publishedAt, lang);
+  const timeText = formatRelativeTime(story.publishedAt, uiLang);
+  const isHindiView = displayLang === 'hi';
 
   return (
     <article className="py-7 sm:py-9">
@@ -265,7 +295,46 @@ function StoryBlock({
           )}
         </div>
 
-        <div className="flex items-center gap-5 shrink-0">
+        <div className="flex items-center gap-4 sm:gap-5 shrink-0">
+          <button
+            type="button"
+            onClick={() => onPlayCard(story)}
+            aria-pressed={isAudioActive}
+            aria-label={copy.playStory}
+            title={copy.playStory}
+            className={
+              isAudioActive
+                ? 'flex items-center gap-1.5 py-1 font-semibold text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400'
+                : 'flex items-center gap-1.5 py-1 text-neutral-500 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400'
+            }
+          >
+            <Play
+              size={15}
+              strokeWidth={isAudioActive ? 2 : 1.75}
+              fill={isAudioActive ? 'currentColor' : 'none'}
+            />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onTranslateCard(story)}
+            disabled={isTranslating}
+            aria-pressed={isHindiView}
+            aria-label={isHindiView ? copy.showEnglish : copy.translateStory}
+            title={isHindiView ? copy.showEnglish : copy.translateStory}
+            className={
+              isHindiView
+                ? 'flex items-center gap-1.5 py-1 font-semibold text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400 disabled:opacity-60'
+                : 'flex items-center gap-1.5 py-1 text-neutral-500 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400 disabled:opacity-60'
+            }
+          >
+            {isTranslating ? (
+              <Spinner size="xs" label={copy.translating} />
+            ) : (
+              <Languages size={16} strokeWidth={isHindiView ? 2 : 1.75} />
+            )}
+          </button>
+
           <button
             type="button"
             onClick={() => onLike(story)}
@@ -344,6 +413,12 @@ function NewsroomApp() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [listenOpen, setListenOpen] = useState(false);
   const [listenCategory, setListenCategory] = useState<ListenCategory | null>(null);
+  const [listenStartId, setListenStartId] = useState<string | null>(null);
+  const [playToken, setPlayToken] = useState(0);
+  const [activeAudioStoryId, setActiveAudioStoryId] = useState<string | null>(null);
+  const [headerVisible, setHeaderVisible] = useState(true);
+  const [cardLangOverrides, setCardLangOverrides] = useState<Record<string, Language>>({});
+  const [translatingIds, setTranslatingIds] = useState<Set<string>>(() => new Set());
   const [lang, setLang] = useState<Language>(() => {
     try {
       return window.localStorage.getItem('newsroom-lang') === 'hi' ? 'hi' : 'en';
@@ -360,6 +435,7 @@ function NewsroomApp() {
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const lastScrollYRef = useRef(0);
   const pollAttemptsRef = useRef(0);
   const pollTimerRef = useRef<number | null>(null);
   const attemptedTranslateRef = useRef<Set<string>>(new Set());
@@ -399,11 +475,93 @@ function NewsroomApp() {
 
   const handleLangChange = (next: Language) => {
     setLang(next);
+    setCardLangOverrides({});
     try {
       window.localStorage.setItem('newsroom-lang', next);
     } catch {
       // Ignore storage errors in restricted contexts.
     }
+  };
+
+  const handleToggleGlobalLang = () => {
+    handleLangChange(lang === 'hi' ? 'en' : 'hi');
+  };
+
+  const handleTranslateCard = async (story: Story) => {
+    const currentDisplayLang: Language = cardLangOverrides[story.id] ?? lang;
+    if (currentDisplayLang === 'hi') {
+      setCardLangOverrides((prev) => ({ ...prev, [story.id]: 'en' }));
+      return;
+    }
+
+    if (!needsHindiTranslation(story)) {
+      setCardLangOverrides((prev) => ({ ...prev, [story.id]: 'hi' }));
+      return;
+    }
+
+    setTranslatingIds((prev) => {
+      const next = new Set(prev);
+      next.add(story.id);
+      return next;
+    });
+
+    try {
+      const res = await fetch('/api/translate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: [story.id] }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          translations?: Record<string, { headlineHi: string; summaryHi: string }>;
+        };
+        const item = data.translations?.[story.id];
+        if (item) {
+          setStories((prev) =>
+            prev.map((s) =>
+              s.id === story.id
+                ? {
+                    ...s,
+                    headlineHi: item.headlineHi || s.headlineHi,
+                    summaryHi: item.summaryHi || s.summaryHi,
+                  }
+                : s,
+            ),
+          );
+          setSavedStories((prev) => {
+            if (!prev.some((s) => s.id === story.id)) return prev;
+            const updated = prev.map((s) =>
+              s.id === story.id
+                ? {
+                    ...s,
+                    headlineHi: item.headlineHi || s.headlineHi,
+                    summaryHi: item.summaryHi || s.summaryHi,
+                  }
+                : s,
+            );
+            saveSavedStories(updated);
+            return updated;
+          });
+          setCardLangOverrides((prev) => ({ ...prev, [story.id]: 'hi' }));
+        }
+      }
+    } catch {
+      // Keep original story text if translation fails.
+    } finally {
+      setTranslatingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(story.id);
+        return next;
+      });
+    }
+  };
+
+  const handlePlayCard = (story: Story) => {
+    setListenOpen(true);
+    setListenCategory(tab);
+    setListenStartId(story.id);
+    setPlayToken((prev) => prev + 1);
+    setHeaderVisible(true);
   };
 
   const recordSignal = (story: Story, weight: number | null) => {
@@ -572,13 +730,35 @@ function NewsroomApp() {
     setListenOpen((prev) => {
       if (prev) {
         setListenCategory(null);
+        setListenStartId(null);
+        setActiveAudioStoryId(null);
         return false;
       }
-      // Always ask which category first when opening Listen.
+      // Always ask which category first when opening Listen from header.
       setListenCategory(null);
+      setListenStartId(null);
+      setHeaderVisible(true);
       return true;
     });
   };
+
+  useEffect(() => {
+    lastScrollYRef.current = window.scrollY;
+    const onScroll = () => {
+      const y = window.scrollY;
+      const delta = y - lastScrollYRef.current;
+      if (y <= 56 || searchOpen || listenOpen) {
+        setHeaderVisible(true);
+      } else if (delta > 10) {
+        setHeaderVisible(false);
+      } else if (delta < -6) {
+        setHeaderVisible(true);
+      }
+      lastScrollYRef.current = y;
+    };
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, [searchOpen, listenOpen]);
 
   useEffect(() => {
     if (searchOpen) {
@@ -792,6 +972,10 @@ function NewsroomApp() {
       listenQueueRef.current = [];
       return [];
     }
+    if (listenCategory === tab && filteredStories.length > 0 && listenStartId) {
+      listenQueueRef.current = filteredStories;
+      return filteredStories;
+    }
     if (listenCategory === 'Saved') {
       const list = savedStoriesRef.current.map((snap) => ({
         id: snap.id,
@@ -821,7 +1005,7 @@ function NewsroomApp() {
     listenQueueRef.current = ranked;
     return ranked;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [listenCategory, stories.length]);
+  }, [listenCategory, stories.length, listenStartId, tab]);
 
   const visibleStories = useMemo(
     () => filteredStories.slice(0, visibleCount),
@@ -913,181 +1097,181 @@ function NewsroomApp() {
     };
   }, [lang, loading, visibleStories, storiesById]);
 
-  const remainingCount = Math.max(0, filteredStories.length - visibleStories.length);
   const formattedUpdated = updatedAt ? formatUpdatedTime(updatedAt, lang) : '';
 
-  const statusLine = refreshing
-    ? copy.updating
-    : translating
-      ? copy.translating
-      : tab === 'Saved'
-        ? `${filteredStories.length} ${copy.stories}`
-        : formattedUpdated
-          ? `${copy.updated} ${formattedUpdated} · ${filteredStories.length} ${copy.stories}`
-          : '';
+  const showBusySpinner = refreshing || translating;
+  const statusLine =
+    tab === 'Saved'
+      ? ''
+      : formattedUpdated
+        ? `${copy.updated} ${formattedUpdated} · ${filteredStories.length} ${copy.stories}`
+        : '';
 
   return (
     <div className="min-h-screen bg-white text-neutral-950 dark:bg-[#0a0a0a] dark:text-neutral-50">
-      <div className="mx-auto max-w-4xl px-5 py-8 sm:px-8 sm:py-12">
-        <header className="border-b border-neutral-200 pb-6 dark:border-neutral-800">
-          <div className="flex items-center justify-between gap-4">
-            <h1 className="text-4xl font-bold leading-none tracking-tight whitespace-nowrap shrink-0 sm:text-5xl">
-              Newsroom
-            </h1>
+      <div className="mx-auto max-w-4xl px-5 pb-10 sm:px-8 sm:pb-14">
+        <div
+          className={
+            headerVisible
+              ? 'sticky top-0 z-30 -mx-5 bg-white px-5 pt-6 dark:bg-[#0a0a0a] sm:-mx-8 sm:px-8 sm:pt-8'
+              : 'sticky top-0 z-30 -mx-5 -translate-y-full pointer-events-none bg-white px-5 pt-6 dark:bg-[#0a0a0a] sm:-mx-8 sm:px-8 sm:pt-8'
+          }
+        >
+          <header className="border-b border-neutral-200 pb-5 dark:border-neutral-800">
+            <div className="flex items-center justify-between gap-4">
+              <h1 className="text-4xl font-bold leading-none tracking-tight whitespace-nowrap shrink-0 sm:text-5xl">
+                Newsroom
+              </h1>
 
-            <div className="flex items-center gap-3 sm:gap-4 shrink-0">
-              <div className="flex items-center gap-2 text-sm whitespace-nowrap">
+              <div className="flex items-center gap-2 sm:gap-3 shrink-0">
                 <button
                   type="button"
-                  onClick={() => handleLangChange('en')}
-                  aria-pressed={lang === 'en'}
-                  className={
-                    lang === 'en'
-                      ? 'font-semibold text-blue-700 underline underline-offset-4 dark:text-blue-400'
-                      : 'text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100'
-                  }
-                >
-                  EN
-                </button>
-                <span className="text-neutral-300 dark:text-neutral-700" aria-hidden="true">
-                  /
-                </span>
-                <button
-                  type="button"
-                  onClick={() => handleLangChange('hi')}
+                  onClick={handleToggleGlobalLang}
                   aria-pressed={lang === 'hi'}
+                  aria-label={copy.switchLang}
+                  title={copy.switchLang}
                   className={
                     lang === 'hi'
-                      ? 'font-semibold text-blue-700 underline underline-offset-4 dark:text-blue-400'
-                      : 'text-neutral-500 hover:text-neutral-900 dark:text-neutral-400 dark:hover:text-neutral-100'
+                      ? 'flex h-9 w-9 items-center justify-center text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400'
+                      : 'flex h-9 w-9 items-center justify-center text-neutral-700 hover:text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-300 dark:hover:text-blue-400 dark:focus-visible:outline-blue-400'
                   }
                 >
-                  हिन्दी
+                  <Languages size={20} strokeWidth={1.75} />
                 </button>
-              </div>
 
-              <button
-                type="button"
-                onClick={toggleListen}
-                aria-expanded={listenOpen}
-                aria-label={copy.listen}
-                title={copy.listen}
-                className={
-                  listenOpen
-                    ? 'flex h-9 w-9 items-center justify-center text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400'
-                    : 'flex h-9 w-9 items-center justify-center text-neutral-700 hover:text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-300 dark:hover:text-blue-400 dark:focus-visible:outline-blue-400'
-                }
-              >
-                <Headphones size={20} strokeWidth={1.75} />
-              </button>
-
-              <button
-                type="button"
-                onClick={toggleSearch}
-                aria-expanded={searchOpen}
-                aria-label={searchOpen ? copy.closeSearch : copy.openSearch}
-                title={searchOpen ? copy.closeSearch : copy.openSearch}
-                className={
-                  searchOpen
-                    ? 'flex h-9 w-9 items-center justify-center text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400'
-                    : 'flex h-9 w-9 items-center justify-center text-neutral-700 hover:text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-300 dark:hover:text-blue-400 dark:focus-visible:outline-blue-400'
-                }
-              >
-                {searchOpen ? <X size={20} strokeWidth={1.75} /> : <Search size={20} strokeWidth={1.75} />}
-              </button>
-            </div>
-          </div>
-
-          {statusLine && (
-            <p className="mt-4 text-xs text-neutral-500 dark:text-neutral-400 tabular-nums">
-              {statusLine}
-            </p>
-          )}
-
-          {searchOpen && (
-            <div className="relative mt-4">
-              <input
-                ref={searchInputRef}
-                type="search"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Escape') {
-                    setQuery('');
-                    setSearchOpen(false);
-                  }
-                }}
-                placeholder={copy.searchPlaceholder}
-                aria-label={copy.searchPlaceholder}
-                className="w-full border-b border-neutral-300 bg-transparent py-2 pr-16 text-base text-neutral-950 placeholder:text-neutral-400 focus:border-blue-700 focus:outline-none dark:border-neutral-700 dark:text-neutral-50 dark:placeholder:text-neutral-500 dark:focus:border-blue-400"
-              />
-              {query && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setQuery('');
-                    searchInputRef.current?.focus();
-                  }}
-                  className="absolute right-0 top-2 text-xs font-medium text-blue-700 hover:underline dark:text-blue-400"
+                  onClick={toggleListen}
+                  aria-expanded={listenOpen}
+                  aria-label={copy.listen}
+                  title={copy.listen}
+                  className={
+                    listenOpen
+                      ? 'flex h-9 w-9 items-center justify-center text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400'
+                      : 'flex h-9 w-9 items-center justify-center text-neutral-700 hover:text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-300 dark:hover:text-blue-400 dark:focus-visible:outline-blue-400'
+                  }
                 >
-                  {copy.clearSearch}
+                  <Headphones size={20} strokeWidth={1.75} />
                 </button>
-              )}
+
+                <button
+                  type="button"
+                  onClick={toggleSearch}
+                  aria-expanded={searchOpen}
+                  aria-label={searchOpen ? copy.closeSearch : copy.openSearch}
+                  title={searchOpen ? copy.closeSearch : copy.openSearch}
+                  className={
+                    searchOpen
+                      ? 'flex h-9 w-9 items-center justify-center text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400'
+                      : 'flex h-9 w-9 items-center justify-center text-neutral-700 hover:text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-300 dark:hover:text-blue-400 dark:focus-visible:outline-blue-400'
+                  }
+                >
+                  {searchOpen ? <X size={20} strokeWidth={1.75} /> : <Search size={20} strokeWidth={1.75} />}
+                </button>
+              </div>
             </div>
-          )}
-        </header>
 
-        <AudioBar
-          lang={lang}
-          listenOpen={listenOpen}
-          listenCategory={listenCategory}
-          queue={listenQueue}
-          hasSaved={savedStories.length > 0}
-          tabLabels={copy.tabs}
-          votes={votes}
-          savedIds={savedIds}
-          onLike={handleLike}
-          onDislike={handleDislike}
-          onToggleSave={handleToggleSave}
-          onSelectCategory={(cat) => setListenCategory(cat)}
-          onChangeCategory={() => setListenCategory(null)}
-          onClose={() => {
-            setListenOpen(false);
-            setListenCategory(null);
-          }}
-        />
+            {(showBusySpinner || statusLine) && (
+              <div className="mt-3 flex min-h-4 items-center gap-2 text-xs text-neutral-500 dark:text-neutral-400 tabular-nums">
+                {showBusySpinner ? <Spinner size="xs" label={refreshing ? copy.updating : copy.translating} /> : null}
+                {!showBusySpinner && statusLine ? <span>{statusLine}</span> : null}
+              </div>
+            )}
 
-        <nav
-          aria-label={lang === 'hi' ? 'श्रेणियाँ' : 'Categories'}
-          className="no-scrollbar flex items-center gap-6 overflow-x-auto border-b border-neutral-200 dark:border-neutral-800"
-        >
-          {TABS.map((item) => {
-            const active = tab === item;
-            const label =
-              item === 'Saved' && savedStories.length > 0
-                ? `${copy.tabs[item]} (${savedStories.length})`
-                : copy.tabs[item];
-            return (
-              <button
-                key={item}
-                type="button"
-                onClick={() => setTab(item)}
-                aria-current={active ? 'page' : undefined}
-                className={
-                  active
-                    ? 'border-b-2 border-blue-700 py-3.5 text-sm font-semibold whitespace-nowrap shrink-0 text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:border-blue-400 dark:text-neutral-50 dark:focus-visible:outline-blue-400 tabular-nums'
-                    : 'border-b-2 border-transparent py-3.5 text-sm font-normal whitespace-nowrap shrink-0 text-neutral-500 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400 tabular-nums'
-                }
-              >
-                {label}
-              </button>
-            );
-          })}
-        </nav>
+            {searchOpen && (
+              <div className="relative mt-4">
+                <input
+                  ref={searchInputRef}
+                  type="search"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      setQuery('');
+                      setSearchOpen(false);
+                    }
+                  }}
+                  placeholder={copy.searchPlaceholder}
+                  aria-label={copy.searchPlaceholder}
+                  className="w-full border-b border-neutral-300 bg-transparent py-2 pr-16 text-base text-neutral-950 placeholder:text-neutral-400 focus:border-blue-700 focus:outline-none dark:border-neutral-700 dark:text-neutral-50 dark:placeholder:text-neutral-500 dark:focus:border-blue-400"
+                />
+                {query && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuery('');
+                      searchInputRef.current?.focus();
+                    }}
+                    className="absolute right-0 top-2 text-xs font-medium text-blue-700 hover:underline dark:text-blue-400"
+                  >
+                    {copy.clearSearch}
+                  </button>
+                )}
+              </div>
+            )}
+          </header>
+
+          <AudioBar
+            lang={lang}
+            listenOpen={listenOpen}
+            listenCategory={listenCategory}
+            queue={listenQueue}
+            hasSaved={savedStories.length > 0}
+            tabLabels={copy.tabs}
+            votes={votes}
+            savedIds={savedIds}
+            startStoryId={listenStartId}
+            playToken={playToken}
+            onActiveStoryChange={setActiveAudioStoryId}
+            onLike={handleLike}
+            onDislike={handleDislike}
+            onToggleSave={handleToggleSave}
+            onSelectCategory={(cat) => {
+              setListenStartId(null);
+              setListenCategory(cat);
+            }}
+            onChangeCategory={() => {
+              setListenStartId(null);
+              setListenCategory(null);
+            }}
+            onClose={() => {
+              setListenOpen(false);
+              setListenCategory(null);
+              setListenStartId(null);
+              setActiveAudioStoryId(null);
+            }}
+          />
+
+          <nav
+            aria-label={lang === 'hi' ? 'श्रेणियाँ' : 'Categories'}
+            className="no-scrollbar flex items-center gap-6 overflow-x-auto border-b border-neutral-200 dark:border-neutral-800"
+          >
+            {TABS.map((item) => {
+              const active = tab === item;
+              return (
+                <button
+                  key={item}
+                  type="button"
+                  onClick={() => setTab(item)}
+                  aria-current={active ? 'page' : undefined}
+                  className={
+                    active
+                      ? 'border-b-2 border-blue-700 py-3.5 text-sm font-semibold whitespace-nowrap shrink-0 text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:border-blue-400 dark:text-neutral-50 dark:focus-visible:outline-blue-400'
+                      : 'border-b-2 border-transparent py-3.5 text-sm font-normal whitespace-nowrap shrink-0 text-neutral-500 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400'
+                  }
+                >
+                  {copy.tabs[item]}
+                </button>
+              );
+            })}
+          </nav>
+        </div>
 
         <main>
           {loading ? (
-            <p className="py-16 text-sm text-neutral-500 dark:text-neutral-400">{copy.loading}</p>
+            <div className="flex justify-center py-20">
+              <Spinner size="md" label={copy.loading} />
+            </div>
           ) : error ? (
             <div className="py-16">
               <p className="text-sm text-neutral-600 dark:text-neutral-400">{copy.error}</p>
@@ -1113,24 +1297,33 @@ function NewsroomApp() {
                   <StoryBlock
                     key={story.id}
                     story={story}
-                    lang={lang}
+                    uiLang={lang}
+                    displayLang={cardLangOverrides[story.id] ?? lang}
                     vote={votes[story.id]}
                     isSaved={savedIds.has(story.id)}
+                    isTranslating={translatingIds.has(story.id)}
+                    isAudioActive={activeAudioStoryId === story.id}
                     onLike={handleLike}
                     onDislike={handleDislike}
                     onToggleSave={handleToggleSave}
+                    onTranslateCard={handleTranslateCard}
+                    onPlayCard={handlePlayCard}
                   />
                 ))}
               </div>
 
               {hasMore && (
-                <div ref={sentinelRef} className="border-t border-neutral-200 pt-6 dark:border-neutral-800">
+                <div
+                  ref={sentinelRef}
+                  className="flex justify-center border-t border-neutral-200 py-8 dark:border-neutral-800"
+                >
                   <button
                     type="button"
                     onClick={() => setVisibleCount((prev) => prev + PAGE_SIZE)}
-                    className="w-full border border-neutral-300 py-3 text-sm font-medium text-blue-700 hover:border-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:border-neutral-700 dark:text-blue-400 dark:hover:border-blue-400 dark:focus-visible:outline-blue-400 tabular-nums"
+                    aria-label={copy.loadMore}
+                    className="flex h-10 w-10 items-center justify-center focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:focus-visible:outline-blue-400"
                   >
-                    {copy.loadMore} ({remainingCount})
+                    <Spinner size="md" label={copy.loadMore} />
                   </button>
                 </div>
               )}
@@ -1138,8 +1331,21 @@ function NewsroomApp() {
           )}
         </main>
 
-        <footer className="mt-8 border-t border-neutral-200 pt-6 dark:border-neutral-800">
-          <p className="text-xs text-neutral-500 dark:text-neutral-400">{copy.aiNote}</p>
+        <footer className="mt-8 border-t border-neutral-200 pt-6 text-xs text-neutral-500 dark:border-neutral-800 dark:text-neutral-400">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p>{copy.aiNote}</p>
+            <p>
+              Newsroom made by{' '}
+              <a
+                href="https://bipin.site"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-medium text-blue-700 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400"
+              >
+                Bipin Yadav
+              </a>
+            </p>
+          </div>
         </footer>
       </div>
     </div>
