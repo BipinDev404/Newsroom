@@ -5,13 +5,28 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { doc, getDoc } from 'firebase/firestore';
-import { Search, X } from 'lucide-react';
+import { Bookmark, Search, ThumbsDown, ThumbsUp, X } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import {
+  buildPreferenceProfile,
+  loadSavedStories,
+  loadSignals,
+  loadVotes,
+  saveSavedStories,
+  saveSignals,
+  saveVotes,
+  scoreStory,
+  type SignalRecord,
+  type StorySnapshot,
+  type VotesMap,
+} from './lib/personalize';
 import { CATEGORIES, type Category, type Language, type NewsApiResponse, type Story, type TabFilter } from './types';
 
-const TABS: TabFilter[] = ['All', ...CATEGORIES];
-const PAGE_SIZE = 40;
+type ExtendedTab = TabFilter | 'Saved';
+
+const TABS: ExtendedTab[] = ['All', ...CATEGORIES, 'Saved'];
+const PAGE_SIZE = 35;
 
 const LABELS = {
   en: {
@@ -24,10 +39,15 @@ const LABELS = {
     closeSearch: 'Close search',
     clearSearch: 'Clear',
     original: 'Original',
+    like: 'Like',
+    dislike: 'Dislike',
+    save: 'Save',
+    saved: 'Saved',
     loading: 'Loading…',
     error: 'Unable to load news right now.',
     retry: 'Try again',
     empty: 'No matching stories.',
+    emptySaved: 'No saved stories yet.',
     loadMore: 'Load more',
     aiNote: 'Summaries are written by AI.',
     tabs: {
@@ -40,7 +60,8 @@ const LABELS = {
       Sports: 'Sports',
       Entertainment: 'Entertainment',
       Health: 'Health',
-    } as Record<TabFilter, string>,
+      Saved: 'Saved',
+    } as Record<ExtendedTab, string>,
     categories: {
       World: 'World',
       India: 'India',
@@ -62,10 +83,15 @@ const LABELS = {
     closeSearch: 'खोज बंद करें',
     clearSearch: 'हटाएं',
     original: 'मूल लेख',
+    like: 'पसंद',
+    dislike: 'नापसंद',
+    save: 'सहेजें',
+    saved: 'सहेजा गया',
     loading: 'लोड हो रहा है…',
     error: 'अभी समाचार लोड नहीं हो पाए।',
     retry: 'पुनः प्रयास करें',
     empty: 'कोई मेल खाने वाला समाचार नहीं मिला।',
+    emptySaved: 'अभी कोई समाचार सहेजा नहीं गया है।',
     loadMore: 'और दिखाएं',
     aiNote: 'सारांश AI द्वारा लिखे गए हैं।',
     tabs: {
@@ -78,7 +104,8 @@ const LABELS = {
       Sports: 'खेल',
       Entertainment: 'मनोरंजन',
       Health: 'स्वास्थ्य',
-    } as Record<TabFilter, string>,
+      Saved: 'सहेजे गए',
+    } as Record<ExtendedTab, string>,
     categories: {
       World: 'विश्व',
       India: 'भारत',
@@ -146,11 +173,19 @@ function getSummary(story: Story, lang: Language): string {
 function StoryBlock({
   story,
   lang,
-  isLead,
+  vote,
+  isSaved,
+  onLike,
+  onDislike,
+  onToggleSave,
 }: {
   story: Story;
   lang: Language;
-  isLead: boolean;
+  vote: 'like' | 'dislike' | undefined;
+  isSaved: boolean;
+  onLike: (story: Story) => void;
+  onDislike: (story: Story) => void;
+  onToggleSave: (story: Story) => void;
 }) {
   const copy = LABELS[lang];
   const headline = getHeadline(story, lang);
@@ -159,14 +194,8 @@ function StoryBlock({
   const timeText = formatRelativeTime(story.publishedAt, lang);
 
   return (
-    <article className={isLead ? 'py-8 sm:py-10' : 'py-6 sm:py-7'}>
-      <h2
-        className={
-          isLead
-            ? 'text-2xl font-bold leading-snug tracking-tight text-neutral-950 dark:text-neutral-50 sm:text-3xl [text-wrap:balance]'
-            : 'text-lg font-semibold leading-snug tracking-tight text-neutral-950 dark:text-neutral-50 [text-wrap:balance]'
-        }
-      >
+    <article className="py-7 sm:py-9">
+      <h2 className="text-2xl font-bold leading-snug tracking-tight text-neutral-950 dark:text-neutral-50 sm:text-3xl [text-wrap:balance]">
         {safeUrl ? (
           <a
             href={safeUrl}
@@ -182,40 +211,90 @@ function StoryBlock({
       </h2>
 
       {summary && (
-        <p
-          className={
-            isLead
-              ? 'mt-3 text-base leading-relaxed text-neutral-700 dark:text-neutral-300'
-              : 'mt-2 text-sm leading-relaxed text-neutral-700 dark:text-neutral-300'
-          }
-        >
+        <p className="mt-3 max-w-3xl text-base leading-relaxed text-neutral-700 dark:text-neutral-300">
           {summary}
         </p>
       )}
 
-      <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-neutral-500 dark:text-neutral-400 tabular-nums">
-        <span>{copy.categories[story.category]}</span>
-        <span aria-hidden="true">·</span>
-        <span>{story.source}</span>
-        {timeText && (
-          <>
-            <span aria-hidden="true">·</span>
-            <time dateTime={story.publishedAt}>{timeText}</time>
-          </>
-        )}
-        {safeUrl && (
-          <>
-            <span aria-hidden="true">·</span>
-            <a
-              href={safeUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="font-medium text-blue-700 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400"
-            >
-              {copy.original} ↗
-            </a>
-          </>
-        )}
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 text-xs text-neutral-500 dark:text-neutral-400">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 tabular-nums">
+          <span>{copy.categories[story.category]}</span>
+          <span aria-hidden="true">·</span>
+          <span>{story.source}</span>
+          {timeText && (
+            <>
+              <span aria-hidden="true">·</span>
+              <time dateTime={story.publishedAt}>{timeText}</time>
+            </>
+          )}
+          {safeUrl && (
+            <>
+              <span aria-hidden="true">·</span>
+              <a
+                href={safeUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-medium text-blue-700 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400"
+              >
+                {copy.original} ↗
+              </a>
+            </>
+          )}
+        </div>
+
+        <div className="flex items-center gap-4 shrink-0">
+          <button
+            type="button"
+            onClick={() => onLike(story)}
+            aria-pressed={vote === 'like'}
+            aria-label={copy.like}
+            title={copy.like}
+            className={
+              vote === 'like'
+                ? 'flex items-center gap-1.5 font-medium text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400'
+                : 'flex items-center gap-1.5 text-neutral-500 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400'
+            }
+          >
+            <ThumbsUp size={15} strokeWidth={vote === 'like' ? 2.25 : 1.75} />
+            <span className="hidden sm:inline">{copy.like}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onDislike(story)}
+            aria-pressed={vote === 'dislike'}
+            aria-label={copy.dislike}
+            title={copy.dislike}
+            className={
+              vote === 'dislike'
+                ? 'flex items-center gap-1.5 font-medium text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400'
+                : 'flex items-center gap-1.5 text-neutral-500 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400'
+            }
+          >
+            <ThumbsDown size={15} strokeWidth={vote === 'dislike' ? 2.25 : 1.75} />
+            <span className="hidden sm:inline">{copy.dislike}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onToggleSave(story)}
+            aria-pressed={isSaved}
+            aria-label={isSaved ? copy.saved : copy.save}
+            title={isSaved ? copy.saved : copy.save}
+            className={
+              isSaved
+                ? 'flex items-center gap-1.5 font-medium text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400'
+                : 'flex items-center gap-1.5 text-neutral-500 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400'
+            }
+          >
+            <Bookmark
+              size={15}
+              strokeWidth={isSaved ? 2.25 : 1.75}
+              fill={isSaved ? 'currentColor' : 'none'}
+            />
+            <span className="hidden sm:inline">{isSaved ? copy.saved : copy.save}</span>
+          </button>
+        </div>
       </div>
     </article>
   );
@@ -228,7 +307,7 @@ function NewsroomApp() {
   const [translating, setTranslating] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
-  const [tab, setTab] = useState<TabFilter>('All');
+  const [tab, setTab] = useState<ExtendedTab>('All');
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [searchOpen, setSearchOpen] = useState(false);
   const [lang, setLang] = useState<Language>(() => {
@@ -240,13 +319,20 @@ function NewsroomApp() {
   });
   const [query, setQuery] = useState('');
 
+  const [votes, setVotes] = useState<VotesMap>(() => loadVotes());
+  const [savedStories, setSavedStories] = useState<StorySnapshot[]>(() => loadSavedStories());
+  const [signals, setSignals] = useState<Record<string, SignalRecord>>(() => loadSignals());
+
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
   const pollAttemptsRef = useRef(0);
   const pollTimerRef = useRef<number | null>(null);
   const attemptedTranslateRef = useRef<Set<string>>(new Set());
   const inFlightTranslateRef = useRef(false);
 
   const copy = LABELS[lang];
+
+  const savedIds = useMemo(() => new Set(savedStories.map((s) => s.id)), [savedStories]);
 
   const handleLangChange = (next: Language) => {
     setLang(next);
@@ -255,6 +341,81 @@ function NewsroomApp() {
     } catch {
       // Ignore storage errors in restricted contexts.
     }
+  };
+
+  const recordSignal = (story: Story, weight: number | null) => {
+    setSignals((prev) => {
+      const next = { ...prev };
+      if (weight === null) {
+        delete next[story.id];
+      } else {
+        next[story.id] = {
+          id: story.id,
+          category: story.category,
+          source: story.source,
+          headline: story.headline,
+          summaryEn: story.summaryEn,
+          weight,
+        };
+      }
+      saveSignals(next);
+      return next;
+    });
+  };
+
+  const handleLike = (story: Story) => {
+    setVotes((prev) => {
+      const next = { ...prev };
+      if (next[story.id] === 'like') {
+        delete next[story.id];
+        recordSignal(story, null);
+      } else {
+        next[story.id] = 'like';
+        recordSignal(story, 1);
+      }
+      saveVotes(next);
+      return next;
+    });
+  };
+
+  const handleDislike = (story: Story) => {
+    setVotes((prev) => {
+      const next = { ...prev };
+      if (next[story.id] === 'dislike') {
+        delete next[story.id];
+        recordSignal(story, null);
+      } else {
+        next[story.id] = 'dislike';
+        recordSignal(story, -1);
+      }
+      saveVotes(next);
+      return next;
+    });
+  };
+
+  const handleToggleSave = (story: Story) => {
+    setSavedStories((prev) => {
+      const exists = prev.some((s) => s.id === story.id);
+      const next = exists
+        ? prev.filter((s) => s.id !== story.id)
+        : [
+            {
+              id: story.id,
+              headline: story.headline,
+              headlineHi: story.headlineHi,
+              summaryEn: story.summaryEn,
+              summaryHi: story.summaryHi,
+              source: story.source,
+              url: story.url,
+              publishedAt: story.publishedAt,
+              category: story.category,
+              savedAt: Date.now(),
+            },
+            ...prev,
+          ];
+      saveSavedStories(next);
+      return next;
+    });
   };
 
   const toggleSearch = () => {
@@ -350,10 +511,45 @@ function NewsroomApp() {
     };
   }, []);
 
+  const storiesById = useMemo(() => new Map(stories.map((s) => [s.id, s])), [stories]);
+
+  const profile = useMemo(
+    () => buildPreferenceProfile(votes, savedStories, signals, storiesById),
+    [votes, savedStories, signals, storiesById],
+  );
+
   const filteredStories = useMemo(() => {
     const normalizedQuery = query.trim().toLowerCase();
-    return stories.filter((story) => {
+
+    if (tab === 'Saved') {
+      const savedAsStories: Story[] = savedStories.map((snap) => ({
+        id: snap.id,
+        headline: snap.headline,
+        headlineHi: snap.headlineHi,
+        summaryEn: snap.summaryEn,
+        summaryHi: snap.summaryHi,
+        source: snap.source,
+        url: snap.url,
+        publishedAt: snap.publishedAt,
+        category: snap.category,
+      }));
+      if (!normalizedQuery) return savedAsStories;
+      return savedAsStories.filter(
+        (story) =>
+          story.headline.toLowerCase().includes(normalizedQuery) ||
+          story.headlineHi.toLowerCase().includes(normalizedQuery) ||
+          story.summaryEn.toLowerCase().includes(normalizedQuery) ||
+          story.summaryHi.toLowerCase().includes(normalizedQuery) ||
+          story.source.toLowerCase().includes(normalizedQuery) ||
+          story.category.toLowerCase().includes(normalizedQuery) ||
+          LABELS.hi.categories[story.category].toLowerCase().includes(normalizedQuery),
+      );
+    }
+
+    const baseFiltered = stories.filter((story) => {
       if (tab !== 'All' && story.category !== tab) return false;
+      // Hide explicitly disliked stories from regular feeds unless searching.
+      if (!normalizedQuery && votes[story.id] === 'dislike') return false;
       if (!normalizedQuery) return true;
       return (
         story.headline.toLowerCase().includes(normalizedQuery) ||
@@ -365,21 +561,63 @@ function NewsroomApp() {
         LABELS.hi.categories[story.category].toLowerCase().includes(normalizedQuery)
       );
     });
-  }, [stories, tab, query]);
+
+    const scored = baseFiltered.map((story) => ({
+      story,
+      score: scoreStory(story, profile),
+    }));
+
+    // When the user has preference signals, filter out strongly disliked types unless too few remain.
+    let eligible = scored;
+    if (profile.hasSignals && !normalizedQuery) {
+      const nonDislikedTypes = scored.filter((entry) => entry.score > -4.5);
+      if (nonDislikedTypes.length >= 12) {
+        eligible = nonDislikedTypes;
+      }
+    }
+
+    eligible.sort((a, b) => b.score - a.score);
+    return eligible.map((entry) => entry.story);
+  }, [stories, savedStories, tab, query, votes, profile]);
 
   const visibleStories = useMemo(
     () => filteredStories.slice(0, visibleCount),
     [filteredStories, visibleCount],
   );
 
+  const hasMore = visibleStories.length < filteredStories.length;
+
+  // Automatically load more stories as the user scrolls near the bottom.
+  useEffect(() => {
+    const sentinel = sentinelRef.current;
+    if (!sentinel || !hasMore || loading) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisibleCount((prev) => prev + PAGE_SIZE);
+        }
+      },
+      { rootMargin: '500px 0px' },
+    );
+
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [hasMore, loading, visibleStories.length]);
+
   // Translate currently visible stories into Hindi on demand whenever Hindi mode is active.
   useEffect(() => {
     if (lang !== 'hi' || loading || inFlightTranslateRef.current) return;
 
     const missingIds = visibleStories
-      .filter((story) => needsHindiTranslation(story) && !attemptedTranslateRef.current.has(story.id))
+      .filter(
+        (story) =>
+          storiesById.has(story.id) &&
+          needsHindiTranslation(story) &&
+          !attemptedTranslateRef.current.has(story.id),
+      )
       .map((story) => story.id)
-      .slice(0, PAGE_SIZE);
+      .slice(0, 40);
 
     if (missingIds.length === 0) return;
 
@@ -418,7 +656,6 @@ function NewsroomApp() {
         );
       })
       .catch(() => {
-        // Allow retry on next navigation if network request failed transiently.
         for (const id of missingIds) {
           attemptedTranslateRef.current.delete(id);
         }
@@ -433,10 +670,8 @@ function NewsroomApp() {
     return () => {
       cancelled = true;
     };
-  }, [lang, loading, visibleStories]);
+  }, [lang, loading, visibleStories, storiesById]);
 
-  const leadStory = visibleStories[0] ?? null;
-  const remainingStories = visibleStories.slice(1);
   const remainingCount = Math.max(0, filteredStories.length - visibleStories.length);
   const formattedUpdated = updatedAt ? formatUpdatedTime(updatedAt, lang) : '';
 
@@ -444,13 +679,15 @@ function NewsroomApp() {
     ? copy.updating
     : translating
       ? copy.translating
-      : formattedUpdated
-        ? `${copy.updated} ${formattedUpdated} · ${filteredStories.length} ${copy.stories}`
-        : '';
+      : tab === 'Saved'
+        ? `${filteredStories.length} ${copy.stories}`
+        : formattedUpdated
+          ? `${copy.updated} ${formattedUpdated} · ${filteredStories.length} ${copy.stories}`
+          : '';
 
   return (
     <div className="min-h-screen bg-white text-neutral-950 dark:bg-[#0a0a0a] dark:text-neutral-50">
-      <div className="mx-auto max-w-2xl px-5 py-8 sm:px-6 sm:py-12">
+      <div className="mx-auto max-w-4xl px-5 py-8 sm:px-8 sm:py-12">
         <header className="border-b border-neutral-200 pb-6 dark:border-neutral-800">
           <div className="flex items-center justify-between gap-4">
             <h1 className="text-4xl font-bold leading-none tracking-tight whitespace-nowrap shrink-0 sm:text-5xl">
@@ -545,10 +782,14 @@ function NewsroomApp() {
 
         <nav
           aria-label={lang === 'hi' ? 'श्रेणियाँ' : 'Categories'}
-          className="flex items-center gap-5 overflow-x-auto border-b border-neutral-200 dark:border-neutral-800"
+          className="no-scrollbar flex items-center gap-6 overflow-x-auto border-b border-neutral-200 dark:border-neutral-800"
         >
           {TABS.map((item) => {
             const active = tab === item;
+            const label =
+              item === 'Saved' && savedStories.length > 0
+                ? `${copy.tabs[item]} (${savedStories.length})`
+                : copy.tabs[item];
             return (
               <button
                 key={item}
@@ -557,11 +798,11 @@ function NewsroomApp() {
                 aria-current={active ? 'page' : undefined}
                 className={
                   active
-                    ? 'border-b-2 border-blue-700 py-3 text-sm font-semibold whitespace-nowrap shrink-0 text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:border-blue-400 dark:text-neutral-50 dark:focus-visible:outline-blue-400'
-                    : 'border-b-2 border-transparent py-3 text-sm font-normal whitespace-nowrap shrink-0 text-neutral-500 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400'
+                    ? 'border-b-2 border-blue-700 py-3.5 text-sm font-semibold whitespace-nowrap shrink-0 text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:border-blue-400 dark:text-neutral-50 dark:focus-visible:outline-blue-400 tabular-nums'
+                    : 'border-b-2 border-transparent py-3.5 text-sm font-normal whitespace-nowrap shrink-0 text-neutral-500 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400 tabular-nums'
                 }
               >
-                {copy.tabs[item]}
+                {label}
               </button>
             );
           })}
@@ -584,19 +825,29 @@ function NewsroomApp() {
                 {copy.retry}
               </button>
             </div>
-          ) : !leadStory ? (
-            <p className="py-16 text-sm text-neutral-500 dark:text-neutral-400">{copy.empty}</p>
+          ) : visibleStories.length === 0 ? (
+            <p className="py-16 text-sm text-neutral-500 dark:text-neutral-400">
+              {tab === 'Saved' ? copy.emptySaved : copy.empty}
+            </p>
           ) : (
             <>
               <div className="divide-y divide-neutral-200 dark:divide-neutral-800">
-                <StoryBlock story={leadStory} lang={lang} isLead />
-                {remainingStories.map((story) => (
-                  <StoryBlock key={story.id} story={story} lang={lang} isLead={false} />
+                {visibleStories.map((story) => (
+                  <StoryBlock
+                    key={story.id}
+                    story={story}
+                    lang={lang}
+                    vote={votes[story.id]}
+                    isSaved={savedIds.has(story.id)}
+                    onLike={handleLike}
+                    onDislike={handleDislike}
+                    onToggleSave={handleToggleSave}
+                  />
                 ))}
               </div>
 
-              {remainingCount > 0 && (
-                <div className="border-t border-neutral-200 pt-6 dark:border-neutral-800">
+              {hasMore && (
+                <div ref={sentinelRef} className="border-t border-neutral-200 pt-6 dark:border-neutral-800">
                   <button
                     type="button"
                     onClick={() => setVisibleCount((prev) => prev + PAGE_SIZE)}
