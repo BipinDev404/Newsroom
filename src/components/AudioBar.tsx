@@ -191,6 +191,8 @@ export function AudioBar({
   const inFlightRef = useRef<Map<string, Promise<{ url: string; headline: string } | null>>>(new Map());
   const activeRunIdRef = useRef(0);
   const ttsCooldownUntilRef = useRef(0);
+  const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
+  const voicesRef = useRef<SpeechSynthesisVoice[]>([]);
 
   const copy = COPY[lang];
   const currentStory = listenCategory ? (queue[index] ?? null) : null;
@@ -200,6 +202,7 @@ export function AudioBar({
 
   const stopAllAudio = () => {
     activeRunIdRef.current += 1;
+    utteranceRef.current = null;
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.removeAttribute('src');
@@ -211,6 +214,21 @@ export function AudioBar({
   };
 
   useEffect(() => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      const updateVoices = () => {
+        voicesRef.current = window.speechSynthesis.getVoices();
+      };
+      updateVoices();
+      window.speechSynthesis.addEventListener?.('voiceschanged', updateVoices);
+      return () => {
+        window.speechSynthesis.removeEventListener?.('voiceschanged', updateVoices);
+        stopAllAudio();
+        for (const entry of blobCacheRef.current.values()) {
+          URL.revokeObjectURL(entry.url);
+        }
+        blobCacheRef.current.clear();
+      };
+    }
     return () => {
       stopAllAudio();
       for (const entry of blobCacheRef.current.values()) {
@@ -352,8 +370,8 @@ export function AudioBar({
     utterance.lang = clipLang === 'hi' ? 'hi-IN' : 'en-US';
     utterance.rate = speed;
 
-    const voices = window.speechSynthesis.getVoices();
-    const candidates = voices
+    const loaded = voicesRef.current.length > 0 ? voicesRef.current : window.speechSynthesis.getVoices();
+    const candidates = loaded
       .filter((v) =>
         clipLang === 'hi' ? v.lang.toLowerCase().startsWith('hi') : v.lang.toLowerCase().startsWith('en'),
       )
@@ -379,6 +397,7 @@ export function AudioBar({
 
     utterance.onend = () => {
       if (activeRunIdRef.current !== runId) return;
+      utteranceRef.current = null;
       if (index + 1 < queue.length) {
         setIndex((prev) => prev + 1);
       } else {
@@ -388,10 +407,16 @@ export function AudioBar({
     };
     utterance.onerror = () => {
       if (activeRunIdRef.current !== runId) return;
+      utteranceRef.current = null;
       setIsPlaying(false);
       setIsLoading(false);
     };
 
+    window.speechSynthesis.cancel();
+    if (window.speechSynthesis.paused) {
+      window.speechSynthesis.resume();
+    }
+    utteranceRef.current = utterance;
     setIsLoading(false);
     setIsPlaying(true);
     window.speechSynthesis.speak(utterance);

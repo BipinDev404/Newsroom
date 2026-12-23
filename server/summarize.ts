@@ -387,13 +387,19 @@ const TRANSLATE_SCHEMA = {
   },
 };
 
-export async function translateStoriesToHindi(
-  stories: Story[],
-): Promise<Record<string, { headlineHi: string; summaryHi: string }>> {
-  const ai = getGeminiClient();
-  if (!ai || stories.length === 0) return {};
+function stripJsonFences(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+}
 
-  const compactInput = stories.map((story) => ({
+async function translateSingleChunk(
+  ai: GoogleGenAI,
+  chunk: Story[],
+): Promise<Record<string, { headlineHi: string; summaryHi: string }>> {
+  const compactInput = chunk.map((story) => ({
     id: story.id,
     title: story.headline,
     text: story.summaryEn.slice(0, 260),
@@ -406,45 +412,72 @@ export async function translateStoriesToHindi(
     'Return one object per input id using the exact id provided.',
   ].join('\n');
 
-  try {
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      system_instruction: systemInstruction,
-      input: JSON.stringify(compactInput),
-      store: false,
-      generation_config: {
-        thinking_level: 'minimal',
-      },
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: TRANSLATE_SCHEMA,
-      },
-    });
+  const validIds = new Set(chunk.map((s) => s.id));
 
-    const jsonText = interaction.output_text?.trim();
-    if (!jsonText) return {};
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        system_instruction: systemInstruction,
+        input: JSON.stringify(compactInput),
+        store: false,
+        generation_config: {
+          thinking_level: 'minimal',
+        },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: TRANSLATE_SCHEMA,
+        },
+      });
 
-    const parsed = JSON.parse(jsonText) as unknown;
-    if (!Array.isArray(parsed)) return {};
+      const jsonText = interaction.output_text ? stripJsonFences(interaction.output_text) : '';
+      if (!jsonText) continue;
 
-    const validIds = new Set(stories.map((s) => s.id));
-    const output: Record<string, { headlineHi: string; summaryHi: string }> = {};
+      const parsed = JSON.parse(jsonText) as unknown;
+      if (!Array.isArray(parsed)) continue;
 
-    for (const entry of parsed) {
-      if (!entry || typeof entry !== 'object') continue;
-      const item = entry as { id?: unknown; headlineHi?: unknown; summaryHi?: unknown };
-      if (typeof item.id !== 'string' || !validIds.has(item.id)) continue;
-      output[item.id] = {
-        headlineHi: typeof item.headlineHi === 'string' ? item.headlineHi.trim() : '',
-        summaryHi: typeof item.summaryHi === 'string' ? item.summaryHi.trim() : '',
-      };
+      const output: Record<string, { headlineHi: string; summaryHi: string }> = {};
+      for (const entry of parsed) {
+        if (!entry || typeof entry !== 'object') continue;
+        const item = entry as { id?: unknown; headlineHi?: unknown; summaryHi?: unknown };
+        if (typeof item.id !== 'string' || !validIds.has(item.id)) continue;
+        const headlineHi = typeof item.headlineHi === 'string' ? item.headlineHi.trim() : '';
+        const summaryHi = typeof item.summaryHi === 'string' ? item.summaryHi.trim() : '';
+        if (!headlineHi) continue;
+        output[item.id] = { headlineHi, summaryHi };
+      }
+
+      if (Object.keys(output).length > 0) {
+        return output;
+      }
+    } catch (error) {
+      if (attempt === 1) {
+        console.warn('[gemini] On-demand Hindi translation failed:', error instanceof Error ? error.message : String(error));
+      }
     }
-
-    return output;
-  } catch (error) {
-    console.warn('[gemini] On-demand Hindi translation failed:', error instanceof Error ? error.message : String(error));
-    return {};
   }
+
+  return {};
+}
+
+export async function translateStoriesToHindi(
+  stories: Story[],
+): Promise<Record<string, { headlineHi: string; summaryHi: string }>> {
+  const ai = getGeminiClient();
+  if (!ai || stories.length === 0) return {};
+
+  const CHUNK_SIZE = 10;
+  const chunks: Story[][] = [];
+  for (let i = 0; i < stories.length; i += CHUNK_SIZE) {
+    chunks.push(stories.slice(i, i + CHUNK_SIZE));
+  }
+
+  const output: Record<string, { headlineHi: string; summaryHi: string }> = {};
+  const results = await Promise.all(chunks.map((chunk) => translateSingleChunk(ai, chunk)));
+  for (const res of results) {
+    Object.assign(output, res);
+  }
+  return output;
 }
 

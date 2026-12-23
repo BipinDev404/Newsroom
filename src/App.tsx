@@ -5,7 +5,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { doc, getDoc } from 'firebase/firestore';
-import { Bookmark, Headphones, Languages, Play, Search, ThumbsDown, ThumbsUp, X } from 'lucide-react';
+import { Bookmark, Headphones, Languages, Search, ThumbsDown, ThumbsUp, X } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import { AudioBar, type ListenCategory } from './components/AudioBar';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -75,6 +75,7 @@ const LABELS = {
     translateStory: 'Translate to Hindi',
     showEnglish: 'Show English',
     playStory: 'Play audio',
+    stopAudio: 'Stop audio',
     aiNote: 'Summaries are written by AI.',
     tabs: {
       All: 'All',
@@ -124,6 +125,7 @@ const LABELS = {
     translateStory: 'हिंदी में अनुवाद करें',
     showEnglish: 'अंग्रेज़ी दिखाएं',
     playStory: 'ऑडियो सुनें',
+    stopAudio: 'ऑडियो बंद करें',
     aiNote: 'सारांश AI द्वारा लिखे गए हैं।',
     tabs: {
       All: 'सभी',
@@ -300,19 +302,15 @@ function StoryBlock({
             type="button"
             onClick={() => onPlayCard(story)}
             aria-pressed={isAudioActive}
-            aria-label={copy.playStory}
-            title={copy.playStory}
+            aria-label={isAudioActive ? copy.stopAudio : copy.playStory}
+            title={isAudioActive ? copy.stopAudio : copy.playStory}
             className={
               isAudioActive
                 ? 'flex items-center gap-1.5 py-1 font-semibold text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400'
                 : 'flex items-center gap-1.5 py-1 text-neutral-500 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400'
             }
           >
-            <Play
-              size={15}
-              strokeWidth={isAudioActive ? 2 : 1.75}
-              fill={isAudioActive ? 'currentColor' : 'none'}
-            />
+            <Headphones size={16} strokeWidth={isAudioActive ? 2 : 1.75} />
           </button>
 
           <button
@@ -509,14 +507,23 @@ function NewsroomApp() {
       const res = await fetch('/api/translate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ids: [story.id] }),
+        body: JSON.stringify({
+          ids: [story.id],
+          items: [
+            {
+              id: story.id,
+              headline: story.headline,
+              summaryEn: story.summaryEn,
+            },
+          ],
+        }),
       });
       if (res.ok) {
         const data = (await res.json()) as {
           translations?: Record<string, { headlineHi: string; summaryHi: string }>;
         };
         const item = data.translations?.[story.id];
-        if (item) {
+        if (item && item.headlineHi) {
           setStories((prev) =>
             prev.map((s) =>
               s.id === story.id
@@ -557,6 +564,13 @@ function NewsroomApp() {
   };
 
   const handlePlayCard = (story: Story) => {
+    if (listenOpen && activeAudioStoryId === story.id) {
+      setListenOpen(false);
+      setListenCategory(null);
+      setListenStartId(null);
+      setActiveAudioStoryId(null);
+      return;
+    }
     setListenOpen(true);
     setListenCategory(tab);
     setListenStartId(story.id);
@@ -617,7 +631,7 @@ function NewsroomApp() {
       let eligible = tailScored;
       if (!isSearching && nextProfile.hasSignals) {
         const filteredTail = tailScored.filter(
-          (entry) => nextVotes[entry.id] !== 'dislike' && entry.score > -4.5,
+          (entry) => nextVotes[entry.id] !== 'dislike' && entry.score > -3.5,
         );
         if (filteredTail.length >= 10) {
           eligible = filteredTail;
@@ -883,7 +897,7 @@ function NewsroomApp() {
 
     let eligible = scored;
     if (activeProfile.hasSignals && applyHideDisliked) {
-      const nonDislikedTypes = scored.filter((entry) => entry.score > -4.5);
+      const nonDislikedTypes = scored.filter((entry) => entry.score > -3.5);
       if (nonDislikedTypes.length >= 12) {
         eligible = nonDislikedTypes;
       }
@@ -1034,18 +1048,17 @@ function NewsroomApp() {
   useEffect(() => {
     if (lang !== 'hi' || loading || inFlightTranslateRef.current) return;
 
-    const missingIds = visibleStories
+    const missingStories = visibleStories
       .filter(
         (story) =>
-          storiesById.has(story.id) &&
           needsHindiTranslation(story) &&
           !attemptedTranslateRef.current.has(story.id),
       )
-      .map((story) => story.id)
-      .slice(0, 40);
+      .slice(0, 30);
 
-    if (missingIds.length === 0) return;
+    if (missingStories.length === 0) return;
 
+    const missingIds = missingStories.map((story) => story.id);
     for (const id of missingIds) {
       attemptedTranslateRef.current.add(id);
     }
@@ -1057,7 +1070,14 @@ function NewsroomApp() {
     fetch('/api/translate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ids: missingIds }),
+      body: JSON.stringify({
+        ids: missingIds,
+        items: missingStories.map((s) => ({
+          id: s.id,
+          headline: s.headline,
+          summaryEn: s.summaryEn,
+        })),
+      }),
     })
       .then(async (res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1066,8 +1086,14 @@ function NewsroomApp() {
         };
       })
       .then((data) => {
-        const translations = data.translations;
-        if (!translations || Object.keys(translations).length === 0) return;
+        const translations = data.translations ?? {};
+        // Allow retry for any stories that came back empty in this batch.
+        for (const id of missingIds) {
+          if (!translations[id]?.headlineHi) {
+            attemptedTranslateRef.current.delete(id);
+          }
+        }
+        if (Object.keys(translations).length === 0) return;
         setStories((prev) =>
           prev.map((story) => {
             const t = translations[story.id];
@@ -1079,6 +1105,21 @@ function NewsroomApp() {
             };
           }),
         );
+        setSavedStories((prev) => {
+          let changed = false;
+          const updated = prev.map((snap) => {
+            const t = translations[snap.id];
+            if (!t) return snap;
+            changed = true;
+            return {
+              ...snap,
+              headlineHi: t.headlineHi || snap.headlineHi,
+              summaryHi: t.summaryHi || snap.summaryHi,
+            };
+          });
+          if (changed) saveSavedStories(updated);
+          return changed ? updated : prev;
+        });
       })
       .catch(() => {
         for (const id of missingIds) {
@@ -1095,7 +1136,7 @@ function NewsroomApp() {
     return () => {
       cancelled = true;
     };
-  }, [lang, loading, visibleStories, storiesById]);
+  }, [lang, loading, visibleStories]);
 
   const formattedUpdated = updatedAt ? formatUpdatedTime(updatedAt, lang) : '';
 

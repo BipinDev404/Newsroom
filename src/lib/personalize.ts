@@ -38,23 +38,131 @@ const STOPWORDS = new Set([
   'would', 'should', 'may', 'might', 'than', 'then', 'only', 'even', 'been',
   'being', 'during', 'under', 'amid', 'via', 'per', 'off', 'top', 'live',
   'news', 'update', 'updates', 'report', 'reports', 'video', 'watch', 'today',
-  'india', 'indian', 'world', 'global', 'year', 'years', 'time', 'first',
-  'last', 'next', 'week', 'month', 'day', 'days', 'make', 'makes', 'made',
+  'year', 'years', 'time', 'first', 'last', 'next', 'week', 'month', 'day',
+  'days', 'make', 'makes', 'made', 'get', 'gets', 'got', 'set', 'sets',
+  'his', 'her', 'him', 'she', 'our', 'own', 'say', 'tell', 'tells', 'told',
+  'very', 'much', 'many', 'such', 'each', 'both', 'here', 'there', 'while',
+  'still', 'back', 'down', 'well', 'high', 'take', 'takes', 'took', 'come',
+  'comes', 'came', 'goes', 'gone', 'going', 'like', 'want', 'wants', 'need',
+  'needs', 'show', 'shows', 'shown', 'look', 'looks', 'know', 'knows',
+  'between', 'against', 'through', 'without', 'around', 'among', 'within',
+  'breaking', 'latest', 'full', 'read', 'story', 'hours', 'minutes',
 ]);
 
-export function extractKeywords(story: Pick<Story, 'headline' | 'summaryEn'>): string[] {
-  const raw = `${story.headline} ${story.summaryEn}`
+// Keep important short acronyms that carry strong topic signal (e.g., AI, EV, UN, EU, UK, US, F1, G7).
+const SHORT_SIGNAL_TOKENS = new Set([
+  'ai', 'ev', 'un', 'eu', 'uk', 'us', 'f1', 'g7', 'g20', 'it', 'vr', 'ar',
+  'ml', '5g', '6g', 'tv', 'ip', 'hr', 'pr', 'ad', 'pm', 'cm',
+]);
+
+function stemToken(token: string): string {
+  if (token.length <= 4) return token;
+  if (token.endsWith('ies') && token.length > 5) return `${token.slice(0, -3)}y`;
+  if (token.endsWith('ing') && token.length > 6) return token.slice(0, -3);
+  if (token.endsWith('ment') && token.length > 7) return token.slice(0, -4);
+  if (token.endsWith('tion') && token.length > 7) return token.slice(0, -4);
+  if (token.endsWith('ness') && token.length > 7) return token.slice(0, -4);
+  if (token.endsWith('ers') && token.length > 6) return token.slice(0, -3);
+  if (token.endsWith('ed') && token.length > 5) return token.slice(0, -2);
+  if (token.endsWith('es') && token.length > 5) return token.slice(0, -2);
+  if (token.endsWith('s') && !token.endsWith('ss') && token.length > 4) return token.slice(0, -1);
+  return token;
+}
+
+function tokenizeText(text: string): string[] {
+  const raw = text
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, ' ')
     .split(/\s+/);
+  const out: string[] = [];
+  for (const token of raw) {
+    if (!token || /^\d+$/.test(token)) continue;
+    if (token.length < 3 && !SHORT_SIGNAL_TOKENS.has(token)) continue;
+    if (STOPWORDS.has(token)) continue;
+    out.push(stemToken(token));
+  }
+  return out;
+}
+
+function extractEntities(text: string): string[] {
+  const entities = new Set<string>();
+  // Acronyms (2-6 uppercase letters/digits like RBI, ISRO, NASA, NVIDIA, AI, IPL, GDP, IPO).
+  const acronyms = text.match(/\b[A-Z][A-Z0-9]{1,5}\b/g) ?? [];
+  for (const acr of acronyms) {
+    const lower = acr.toLowerCase();
+    if (STOPWORDS.has(lower)) continue;
+    if (lower.length >= 2 && (lower.length >= 3 || SHORT_SIGNAL_TOKENS.has(lower))) {
+      entities.add(lower);
+    }
+  }
+  // Proper nouns / capitalized words anywhere after the opening word or multi-word names.
+  const words = text.split(/\s+/);
+  for (let i = 1; i < words.length; i += 1) {
+    const clean = words[i].replace(/^[^A-Za-z0-9]+|[^A-Za-z0-9]+$/g, '');
+    if (!clean || clean.length < 3) continue;
+    if (/^[A-Z][a-z]+$/.test(clean)) {
+      const lower = clean.toLowerCase();
+      if (!STOPWORDS.has(lower)) {
+        entities.add(stemToken(lower));
+      }
+    }
+  }
+  return [...entities].slice(0, 14);
+}
+
+function extractBigrams(tokens: string[]): string[] {
+  const bigrams = new Set<string>();
+  for (let i = 0; i < tokens.length - 1; i += 1) {
+    if (tokens[i] === tokens[i + 1]) continue;
+    bigrams.add(`${tokens[i]} ${tokens[i + 1]}`);
+    if (bigrams.size >= 16) break;
+  }
+  return [...bigrams];
+}
+
+export interface StoryFeatures {
+  headlineKeywords: string[];
+  summaryKeywords: string[];
+  entities: string[];
+  bigrams: string[];
+  sourceKey: string;
+}
+
+export function extractStoryFeatures(
+  story: Pick<Story, 'headline' | 'summaryEn' | 'source'>,
+): StoryFeatures {
+  const headlineTokens = tokenizeText(story.headline);
+  const summaryTokens = tokenizeText(story.summaryEn);
+
+  const headlineSet = new Set(headlineTokens);
+  const headlineKeywords = [...headlineSet].slice(0, 14);
+
+  const summarySet = new Set<string>();
+  for (const t of summaryTokens) {
+    if (!headlineSet.has(t)) summarySet.add(t);
+    if (summarySet.size >= 18) break;
+  }
+
+  const entities = extractEntities(`${story.headline} ${story.summaryEn}`);
+  const bigrams = extractBigrams([...headlineTokens.slice(0, 12), ...summaryTokens.slice(0, 10)]);
+
+  return {
+    headlineKeywords,
+    summaryKeywords: [...summarySet],
+    entities,
+    bigrams,
+    sourceKey: story.source.toLowerCase().trim(),
+  };
+}
+
+export function extractKeywords(story: Pick<Story, 'headline' | 'summaryEn'>): string[] {
   const seen = new Set<string>();
   const keywords: string[] = [];
-  for (const token of raw) {
-    if (token.length < 3 || STOPWORDS.has(token) || /^\d+$/.test(token)) continue;
+  for (const token of [...tokenizeText(story.headline), ...tokenizeText(story.summaryEn)]) {
     if (seen.has(token)) continue;
     seen.add(token);
     keywords.push(token);
-    if (keywords.length >= 16) break;
+    if (keywords.length >= 20) break;
   }
   return keywords;
 }
@@ -131,9 +239,10 @@ export function saveSignals(signals: Record<string, SignalRecord>): void {
 
 export interface PreferenceProfile {
   hasSignals: boolean;
-  categoryWeights: Record<string, number>;
   sourceWeights: Record<string, number>;
   keywordWeights: Record<string, number>;
+  entityWeights: Record<string, number>;
+  bigramWeights: Record<string, number>;
 }
 
 export function buildPreferenceProfile(
@@ -142,23 +251,34 @@ export function buildPreferenceProfile(
   signals: Record<string, SignalRecord>,
   storiesById: Map<string, Story>,
 ): PreferenceProfile {
-  const categoryWeights: Record<string, number> = {};
   const sourceWeights: Record<string, number> = {};
   const keywordWeights: Record<string, number> = {};
+  const entityWeights: Record<string, number> = {};
+  const bigramWeights: Record<string, number> = {};
   let signalCount = 0;
 
+  // Cross-category signal accumulation: category tag is intentionally ignored so
+  // likes, saves, and dislikes match strictly on topic keywords, entities, phrases, and source.
   const applySignal = (
-    item: Pick<Story, 'category' | 'source' | 'headline' | 'summaryEn'>,
-    catW: number,
-    srcW: number,
-    kwW: number,
+    item: Pick<Story, 'source' | 'headline' | 'summaryEn'>,
+    multiplier: number,
   ) => {
     signalCount += 1;
-    categoryWeights[item.category] = (categoryWeights[item.category] ?? 0) + catW;
-    const srcKey = item.source.toLowerCase();
-    sourceWeights[srcKey] = (sourceWeights[srcKey] ?? 0) + srcW;
-    for (const kw of extractKeywords(item)) {
-      keywordWeights[kw] = (keywordWeights[kw] ?? 0) + kwW;
+    const f = extractStoryFeatures(item);
+
+    sourceWeights[f.sourceKey] = (sourceWeights[f.sourceKey] ?? 0) + multiplier * 0.9;
+
+    for (const kw of f.headlineKeywords) {
+      keywordWeights[kw] = (keywordWeights[kw] ?? 0) + multiplier * 2.0;
+    }
+    for (const kw of f.summaryKeywords) {
+      keywordWeights[kw] = (keywordWeights[kw] ?? 0) + multiplier * 1.0;
+    }
+    for (const ent of f.entities) {
+      entityWeights[ent] = (entityWeights[ent] ?? 0) + multiplier * 2.4;
+    }
+    for (const bg of f.bigrams) {
+      bigramWeights[bg] = (bigramWeights[bg] ?? 0) + multiplier * 3.0;
     }
   };
 
@@ -166,22 +286,23 @@ export function buildPreferenceProfile(
     const item = storiesById.get(id) ?? signals[id];
     if (!item) continue;
     if (vote === 'like') {
-      applySignal(item, 2, 1.5, 1.25);
+      applySignal(item, 1);
     } else {
-      applySignal(item, -2.5, -2, -2);
+      applySignal(item, -1.5);
     }
   }
 
   // Save carries exactly double the weight of Like.
   for (const saved of savedStories) {
-    applySignal(saved, 4, 3, 2.5);
+    applySignal(saved, 2);
   }
 
   return {
     hasSignals: signalCount > 0,
-    categoryWeights,
     sourceWeights,
     keywordWeights,
+    entityWeights,
+    bigramWeights,
   };
 }
 
@@ -196,22 +317,42 @@ export function scoreStory(
   // Gentle recency score so fresh news stays relevant (max ~4 points).
   const recencyBoost = Math.max(0, 4 - ageHours * 0.14);
 
-  const globalRaw = globalSignals?.[story.category] ?? 0;
-  const globalScore = Math.max(-6, Math.min(6, globalRaw * 0.5));
-
-  if (!profile.hasSignals) return recencyBoost + globalScore;
-
-  const catRaw = profile.categoryWeights[story.category] ?? 0;
-  const srcRaw = profile.sourceWeights[story.source.toLowerCase()] ?? 0;
-  const catScore = Math.max(-10, Math.min(10, catRaw * 0.7));
-  const srcScore = Math.max(-8, Math.min(8, srcRaw * 0.8));
-
-  let kwSum = 0;
-  for (const kw of extractKeywords(story)) {
-    const w = profile.keywordWeights[kw];
-    if (w) kwSum += w;
+  if (!profile.hasSignals) {
+    const globalRaw = globalSignals?.[story.category] ?? 0;
+    const globalScore = Math.max(-2, Math.min(2, globalRaw * 0.25));
+    return recencyBoost + globalScore;
   }
-  const kwScore = Math.max(-10, Math.min(12, kwSum * 0.9));
 
-  return recencyBoost + globalScore + catScore + srcScore + kwScore;
+  const f = extractStoryFeatures(story);
+
+  // Pure cross-category parameter matching: keywords (headline 2x), entities, phrases (bigrams), and source.
+  let kwSum = 0;
+  for (const kw of f.headlineKeywords) {
+    const w = profile.keywordWeights[kw];
+    if (w) kwSum += w * 1.4;
+  }
+  for (const kw of f.summaryKeywords) {
+    const w = profile.keywordWeights[kw];
+    if (w) kwSum += w * 0.7;
+  }
+  const kwScore = Math.max(-18, Math.min(22, kwSum * 0.85));
+
+  let entSum = 0;
+  for (const ent of f.entities) {
+    const w = profile.entityWeights[ent];
+    if (w) entSum += w;
+  }
+  const entScore = Math.max(-16, Math.min(20, entSum * 0.9));
+
+  let bgSum = 0;
+  for (const bg of f.bigrams) {
+    const w = profile.bigramWeights[bg];
+    if (w) bgSum += w;
+  }
+  const bgScore = Math.max(-16, Math.min(24, bgSum));
+
+  const srcRaw = profile.sourceWeights[f.sourceKey] ?? 0;
+  const srcScore = Math.max(-5, Math.min(5, srcRaw * 0.7));
+
+  return recencyBoost + kwScore + entScore + bgScore + srcScore;
 }

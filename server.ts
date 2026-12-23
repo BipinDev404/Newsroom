@@ -271,10 +271,37 @@ async function startServer() {
   });
 
   app.post('/api/translate', async (req, res) => {
-    const rawIds = (req.body as { ids?: unknown } | undefined)?.ids;
+    const body = req.body as {
+      ids?: unknown;
+      items?: unknown;
+    } | undefined;
+    const rawIds = body?.ids;
     if (!Array.isArray(rawIds)) {
       res.status(400).json({ error: 'Invalid request body.' });
       return;
+    }
+
+    const fallbackById = new Map<string, Story>();
+    if (Array.isArray(body?.items)) {
+      for (const raw of body.items.slice(0, MAX_TRANSLATE_IDS)) {
+        if (!raw || typeof raw !== 'object') continue;
+        const entry = raw as { id?: unknown; headline?: unknown; summaryEn?: unknown };
+        if (typeof entry.id !== 'string' || !VALID_STORY_ID.test(entry.id)) continue;
+        const headline = typeof entry.headline === 'string' ? entry.headline.trim().slice(0, 300) : '';
+        if (!headline) continue;
+        const summaryEn = typeof entry.summaryEn === 'string' ? entry.summaryEn.trim().slice(0, 400) : '';
+        fallbackById.set(entry.id, {
+          id: entry.id,
+          headline,
+          headlineHi: '',
+          summaryEn,
+          summaryHi: '',
+          source: '',
+          url: '',
+          publishedAt: '',
+          category: 'World',
+        });
+      }
     }
 
     const requestedIds = [
@@ -291,17 +318,12 @@ async function startServer() {
     }
 
     const edition = await getSavedEdition();
-    if (!edition) {
-      res.json({ translations: {} });
-      return;
-    }
-
-    const byId = new Map<string, Story>(edition.stories.map((s) => [s.id, s]));
+    const byId = new Map<string, Story>((edition?.stories ?? []).map((s) => [s.id, s]));
     const translations: Record<string, { headlineHi: string; summaryHi: string }> = {};
     const toTranslate: Story[] = [];
 
     for (const id of requestedIds) {
-      const story = byId.get(id);
+      const story = byId.get(id) ?? fallbackById.get(id);
       if (!story) continue;
       if (story.headlineHi && (!story.summaryEn || story.summaryHi)) {
         translations[id] = { headlineHi: story.headlineHi, summaryHi: story.summaryHi };
