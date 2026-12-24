@@ -70,6 +70,7 @@ export function buildShareText(params: {
   headline: string;
   summary: string;
   url: string;
+  newsroomUrl?: string;
   source: string;
   lang: Language;
 }): string {
@@ -79,7 +80,11 @@ export function buildShareText(params: {
   if (desc) {
     parts.push(desc);
   }
-  const readLabel = params.lang === 'hi' ? 'पूरा लेख पढ़ें' : 'Read more';
+  const openLabel = params.lang === 'hi' ? 'Newsroom पर पढ़ें' : 'Read on Newsroom';
+  if (params.newsroomUrl?.trim()) {
+    parts.push(`${openLabel}:\n${params.newsroomUrl.trim()}`);
+  }
+  const readLabel = params.lang === 'hi' ? 'मूल लेख' : 'Original';
   const metaLine = params.source.trim() ? `${readLabel} (${params.source.trim()}):` : `${readLabel}:`;
   if (params.url.trim()) {
     parts.push(`${metaLine}\n${params.url.trim()}`);

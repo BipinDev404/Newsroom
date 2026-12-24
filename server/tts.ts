@@ -1,5 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
 import type { Language } from '../src/types.ts';
+import { readTtsCache, writeTtsCache } from './cache.ts';
 
 // Module-scope client required for Gemini 3.8 TTS on v1beta.
 const audioAi = new GoogleGenAI({
@@ -62,6 +63,7 @@ function cacheAudio(key: string, base64Wav: string) {
     if (oldest) audioCache.delete(oldest);
   }
   audioCache.set(key, base64Wav);
+  writeTtsCache(key, base64Wav);
 }
 
 function cleanForSpeech(text: string): string {
@@ -98,6 +100,16 @@ export async function synthesizeStoryAudio(input: {
 
   const cached = audioCache.get(cacheKey);
   if (cached) return { ok: true, audioBase64: cached, voice };
+
+  const diskCached = readTtsCache(cacheKey);
+  if (diskCached) {
+    if (audioCache.size >= MAX_AUDIO_CACHE) {
+      const oldest = audioCache.keys().next().value;
+      if (oldest) audioCache.delete(oldest);
+    }
+    audioCache.set(cacheKey, diskCached);
+    return { ok: true, audioBase64: diskCached, voice };
+  }
 
   const existing = inFlightTts.get(cacheKey);
   if (existing) {

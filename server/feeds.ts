@@ -298,6 +298,17 @@ function parseFeedXml(xml: string, feed: FeedSource): Omit<RawFeedItem, 'id'>[] 
     .slice(0, MAX_ITEMS_PER_FEED);
 }
 
+interface FeedHealth {
+  consecutiveFailures: number;
+  cooldownUntilMs: number;
+  lastLatencyMs: number;
+  lastSuccessMs: number;
+}
+
+const CIRCUIT_FAILURE_THRESHOLD = 3;
+const CIRCUIT_COOLDOWN_MS = 30 * 60 * 1000;
+const feedHealthMap = new Map<string, FeedHealth>();
+
 async function fetchSingleFeed(feed: FeedSource): Promise<Omit<RawFeedItem, 'id'>[]> {
   const response = await fetch(feed.url, {
     signal: AbortSignal.timeout(FEED_TIMEOUT_MS),
@@ -322,27 +333,60 @@ export async function fetchAllFeeds(): Promise<{
 }> {
   const items: RawFeedItem[] = [];
   let succeededFeeds = 0;
+  const now = Date.now();
 
-  for (let start = 0; start < FEED_SOURCES.length; start += FETCH_CONCURRENCY) {
-    const batch = FEED_SOURCES.slice(start, start + FETCH_CONCURRENCY);
+  // Filter out feeds currently in circuit-breaker cooldown; always try again once cooldown expires.
+  const activeFeeds = FEED_SOURCES.filter((feed) => {
+    const health = feedHealthMap.get(feed.url);
+    return !health || now >= health.cooldownUntilMs;
+  });
+
+  // Safety net: if somehow every feed is cooling down, probe all feeds anyway.
+  const targetFeeds = activeFeeds.length > 0 ? activeFeeds : FEED_SOURCES;
+
+  for (let start = 0; start < targetFeeds.length; start += FETCH_CONCURRENCY) {
+    const batch = targetFeeds.slice(start, start + FETCH_CONCURRENCY);
+    const batchStartedAt = Date.now();
     const settled = await Promise.allSettled(batch.map((feed) => fetchSingleFeed(feed)));
+    const elapsedMs = Date.now() - batchStartedAt;
 
     settled.forEach((result, offset) => {
       const feed = batch[offset];
-      if (result.status === 'fulfilled') {
-        if (result.value.length > 0) {
-          succeededFeeds += 1;
-          for (const item of result.value) {
-            items.push({
-              ...item,
-              id: `raw-${items.length}`,
-            });
-          }
+      const prev = feedHealthMap.get(feed.url) ?? {
+        consecutiveFailures: 0,
+        cooldownUntilMs: 0,
+        lastLatencyMs: 0,
+        lastSuccessMs: 0,
+      };
+
+      if (result.status === 'fulfilled' && result.value.length > 0) {
+        succeededFeeds += 1;
+        feedHealthMap.set(feed.url, {
+          consecutiveFailures: 0,
+          cooldownUntilMs: 0,
+          lastLatencyMs: elapsedMs,
+          lastSuccessMs: Date.now(),
+        });
+        for (const item of result.value) {
+          items.push({
+            ...item,
+            id: `raw-${items.length}`,
+          });
         }
       } else {
-        console.warn(
-          `[feeds] Skipped ${feed.name} (${feed.categoryHint}): ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`,
-        );
+        const failures = prev.consecutiveFailures + 1;
+        const openedCircuit = failures >= CIRCUIT_FAILURE_THRESHOLD;
+        feedHealthMap.set(feed.url, {
+          ...prev,
+          consecutiveFailures: failures,
+          cooldownUntilMs: openedCircuit ? Date.now() + CIRCUIT_COOLDOWN_MS : 0,
+          lastLatencyMs: elapsedMs,
+        });
+        if (result.status === 'rejected') {
+          console.warn(
+            `[feeds] Skipped ${feed.name} (${feed.categoryHint})${openedCircuit ? ' [paused 30m]' : ''}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`,
+          );
+        }
       }
     });
   }

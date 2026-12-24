@@ -122,16 +122,22 @@ export function ShareModal({
   const [feedback, setFeedback] = useState<'none' | 'downloaded' | 'text' | 'link' | 'fallback'>('none');
   const feedbackTimerRef = useRef<number | null>(null);
 
+  const newsroomUrl = useMemo(() => {
+    if (typeof window === 'undefined' || !storyId) return '';
+    return `${window.location.origin}/?story=${encodeURIComponent(storyId)}`;
+  }, [storyId]);
+
   const shareText = useMemo(
     () =>
       buildShareText({
         headline,
         summary,
         url,
+        newsroomUrl,
         source,
         lang: displayLang,
       }),
-    [headline, summary, url, source, displayLang],
+    [headline, summary, url, newsroomUrl, source, displayLang],
   );
 
   const filename = useMemo(() => buildShareFilename(headline, storyId), [headline, storyId]);
@@ -246,8 +252,9 @@ export function ShareModal({
   };
 
   const handleCopyLink = async () => {
-    if (!url) return;
-    const ok = await copyToClipboard(url);
+    const target = newsroomUrl || url;
+    if (!target) return;
+    const ok = await copyToClipboard(target);
     if (ok) showFeedback('link');
   };
 

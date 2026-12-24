@@ -5,20 +5,28 @@
 
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { doc, getDoc } from 'firebase/firestore';
-import { Bookmark, Headphones, Languages, Search, ThumbsDown, ThumbsUp, X } from 'lucide-react';
+import { Bookmark, ChevronDown, ChevronUp, Headphones, Languages, ListOrdered, Search, ThumbsDown, ThumbsUp, X } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import { AudioBar, type ListenCategory } from './components/AudioBar';
 import { ArticleDetail } from './components/ArticleDetail';
+import { DigestModal } from './components/DigestModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { OfflineBanner, PWAInstallButton } from './components/PWAControls';
+import { clusterStories } from './lib/cluster';
 import {
   buildPreferenceProfile,
+  isStoryMuted,
   loadKeywords,
+  loadMuted,
+  loadPreviousVisitAt,
   loadReads,
   loadSavedStories,
   loadSignals,
   loadVotes,
+  markCurrentVisit,
   normalizeKeyword,
   saveKeywords,
+  saveMuted,
   saveReads,
   saveSavedStories,
   saveSignals,
@@ -85,11 +93,19 @@ const LABELS = {
     addKeyword: 'Add',
     removeKeyword: 'Remove',
     keywordsHint: 'Stories matching these keywords appear first across all categories.',
+    emptyMuted: 'Nothing muted yet. Mute a keyword, topic, or source to hide it.',
+    mutedPlaceholder: 'Mute keyword or source',
+    mutedHint: 'Stories matching these terms or sources are hidden from your feed.',
+    digest: 'Top 5 brief',
+    moreSource: 'more source',
+    moreSources: 'more sources',
+    newSinceVisit: 'New since your last visit',
     activityTabs: {
       saved: 'Saved',
       liked: 'Liked',
       disliked: 'Disliked',
       keywords: 'Keywords',
+      muted: 'Muted',
     },
     loadMore: 'Load more',
     switchLang: 'Switch to Hindi',
@@ -148,11 +164,19 @@ const LABELS = {
     addKeyword: 'जोड़ें',
     removeKeyword: 'हटाएं',
     keywordsHint: 'इन कीवर्ड से मेल खाने वाले समाचार सभी श्रेणियों में सबसे ऊपर दिखेंगे।',
+    emptyMuted: 'अभी कुछ भी म्यूट नहीं है। छिपाने के लिए कोई विषय या स्रोत जोड़ें।',
+    mutedPlaceholder: 'कीवर्ड या स्रोत म्यूट करें',
+    mutedHint: 'इन शब्दों या स्रोतों से जुड़े समाचार आपकी फ़ीड से छिपा दिए जाएंगे।',
+    digest: 'मुख्य 5 खबरें',
+    moreSource: 'अन्य स्रोत',
+    moreSources: 'अन्य स्रोत',
+    newSinceVisit: 'पिछली विज़िट के बाद नए समाचार',
     activityTabs: {
       saved: 'सहेजे गए',
       liked: 'पसंद',
       disliked: 'नापसंद',
       keywords: 'कीवर्ड',
+      muted: 'म्यूट',
     },
     loadMore: 'और दिखाएं',
     switchLang: 'Switch to English',
@@ -250,10 +274,13 @@ function Spinner({ size = 'md', label }: { size?: 'xs' | 'sm' | 'md'; label?: st
 
 function StoryBlock({
   story,
+  relatedStories,
   uiLang,
   displayLang,
   vote,
   isSaved,
+  isRead,
+  isFocused,
   isTranslating,
   isAudioActive,
   onOpenStory,
@@ -265,10 +292,13 @@ function StoryBlock({
   onPlayCard,
 }: {
   story: Story;
+  relatedStories?: Story[];
   uiLang: Language;
   displayLang: Language;
   vote: 'like' | 'dislike' | undefined;
   isSaved: boolean;
+  isRead: boolean;
+  isFocused: boolean;
   isTranslating: boolean;
   isAudioActive: boolean;
   onOpenStory: (story: Story) => void;
@@ -279,16 +309,31 @@ function StoryBlock({
   onTranslateCard: (story: Story) => void;
   onPlayCard: (story: Story) => void;
 }) {
+  const [expandedRelated, setExpandedRelated] = useState(false);
   const copy = LABELS[uiLang];
   const headline = getHeadline(story, displayLang);
   const summary = getSummary(story, displayLang);
   const safeUrl = getSafeHref(story.url);
   const timeText = formatRelativeTime(story.publishedAt, uiLang);
   const isHindiView = displayLang === 'hi';
+  const related = relatedStories ?? [];
 
   return (
-    <article className="py-7 sm:py-9">
-      <h2 className="text-2xl font-bold leading-snug tracking-tight text-neutral-950 dark:text-neutral-50 sm:text-3xl [text-wrap:balance]">
+    <article
+      data-story-id={story.id}
+      className={
+        isFocused
+          ? 'border-l-2 border-blue-700 py-7 pl-4 sm:py-9 dark:border-blue-400'
+          : 'py-7 sm:py-9'
+      }
+    >
+      <h2
+        className={
+          isRead
+            ? 'text-2xl font-bold leading-snug tracking-tight text-neutral-500 dark:text-neutral-400 sm:text-3xl [text-wrap:balance]'
+            : 'text-2xl font-bold leading-snug tracking-tight text-neutral-950 dark:text-neutral-50 sm:text-3xl [text-wrap:balance]'
+        }
+      >
         <button
           type="button"
           onClick={() => onOpenStory(story)}
@@ -302,6 +347,39 @@ function StoryBlock({
         <p className="mt-3 max-w-3xl text-base leading-relaxed text-neutral-700 dark:text-neutral-300">
           {summary}
         </p>
+      )}
+
+      {related.length > 0 && (
+        <div className="mt-3">
+          <button
+            type="button"
+            onClick={() => setExpandedRelated((prev) => !prev)}
+            aria-expanded={expandedRelated}
+            className="inline-flex items-center gap-1 text-xs font-medium text-neutral-600 hover:text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-blue-400 dark:focus-visible:outline-blue-400"
+          >
+            <span>
+              +{related.length} {related.length === 1 ? copy.moreSource : copy.moreSources}
+            </span>
+            {expandedRelated ? <ChevronUp size={13} strokeWidth={1.75} /> : <ChevronDown size={13} strokeWidth={1.75} />}
+          </button>
+
+          {expandedRelated && (
+            <ul className="mt-2 space-y-1.5 border-l border-neutral-200 pl-3 text-xs dark:border-neutral-800">
+              {related.map((alt) => (
+                <li key={alt.id} className="flex flex-wrap items-baseline gap-x-2">
+                  <button
+                    type="button"
+                    onClick={() => onOpenStory(alt)}
+                    className="text-left font-medium text-neutral-800 hover:text-blue-700 dark:text-neutral-200 dark:hover:text-blue-400"
+                  >
+                    {getHeadline(alt, displayLang)}
+                  </button>
+                  <span className="text-neutral-500 dark:text-neutral-400">{alt.source}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       )}
 
       <div className="mt-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 text-xs text-neutral-500 dark:text-neutral-400">
@@ -466,8 +544,15 @@ function NewsroomApp() {
   const [reads, setReads] = useState<Record<string, ReadSignalRecord>>(() => loadReads());
   const [keywords, setKeywords] = useState<string[]>(() => loadKeywords());
   const [keywordInput, setKeywordInput] = useState('');
+  const [muted, setMuted] = useState<string[]>(() => loadMuted());
+  const [mutedInput, setMutedInput] = useState('');
+  const [digestOpen, setDigestOpen] = useState(false);
+  const [digestQueue, setDigestQueue] = useState<Story[] | null>(null);
+  const [focusedIndex, setFocusedIndex] = useState<number>(-1);
+  const [srAnnouncement, setSrAnnouncement] = useState('');
+  const [previousVisitAt] = useState<number>(() => loadPreviousVisitAt());
   const [selectedStoryId, setSelectedStoryId] = useState<string | null>(null);
-  const [activityFilter, setActivityFilter] = useState<'saved' | 'liked' | 'disliked' | 'keywords'>('saved');
+  const [activityFilter, setActivityFilter] = useState<'saved' | 'liked' | 'disliked' | 'keywords' | 'muted'>('saved');
   const [orderedIds, setOrderedIds] = useState<string[]>([]);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -476,6 +561,7 @@ function NewsroomApp() {
   const savedScrollYRef = useRef(0);
   const pollAttemptsRef = useRef(0);
   const pollTimerRef = useRef<number | null>(null);
+  const deepLinkHandledRef = useRef(false);
   const attemptedTranslateRef = useRef<Set<string>>(new Set());
   const inFlightTranslateRef = useRef(false);
   const globalSignalsRef = useRef<CategorySignals>(EMPTY_SIGNALS);
@@ -484,6 +570,7 @@ function NewsroomApp() {
   const signalsRef = useRef<Record<string, SignalRecord>>(signals);
   const readsRef = useRef<Record<string, ReadSignalRecord>>(reads);
   const keywordsRef = useRef<string[]>(keywords);
+  const mutedRef = useRef<string[]>(muted);
   const updatedAtRef = useRef<string>(updatedAt);
   const storiesFingerprintRef = useRef<string>('');
   const listenQueueRef = useRef<Story[]>([]);
@@ -494,7 +581,20 @@ function NewsroomApp() {
   signalsRef.current = signals;
   readsRef.current = reads;
   keywordsRef.current = keywords;
+  mutedRef.current = muted;
   updatedAtRef.current = updatedAt;
+
+  const announce = (msg: string) => {
+    setSrAnnouncement('');
+    window.requestAnimationFrame(() => setSrAnnouncement(msg));
+  };
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      markCurrentVisit();
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   const copy = LABELS[lang];
   const savedIds = useMemo(() => new Set(savedStories.map((s) => s.id)), [savedStories]);
@@ -665,16 +765,32 @@ function NewsroomApp() {
     rerankTailAfterStory(story.id, votesRef.current, savedStoriesRef.current, signalsRef.current, nextReads);
   };
 
+  const updateUrlStoryParam = (storyId: string | null) => {
+    try {
+      const nextUrl = new URL(window.location.href);
+      if (storyId) {
+        nextUrl.searchParams.set('story', storyId);
+      } else {
+        nextUrl.searchParams.delete('story');
+      }
+      window.history.replaceState(null, '', nextUrl.toString());
+    } catch {
+      // Ignore history API restrictions.
+    }
+  };
+
   const handleOpenStory = (story: Story) => {
     savedScrollYRef.current = window.scrollY;
     setSelectedStoryId(story.id);
     setHeaderVisible(true);
+    updateUrlStoryParam(story.id);
     recordReadIntent(story, 'read');
     window.scrollTo({ top: 0 });
   };
 
   const handleCloseDetail = () => {
     setSelectedStoryId(null);
+    updateUrlStoryParam(null);
     const restoreY = savedScrollYRef.current;
     window.requestAnimationFrame(() => {
       window.scrollTo({ top: restoreY });
@@ -683,6 +799,16 @@ function NewsroomApp() {
 
   const handleOpenOriginal = (story: Story) => {
     recordReadIntent(story, 'original');
+  };
+
+  const handleListenDigest = (topStories: Story[]) => {
+    if (topStories.length === 0) return;
+    setDigestQueue(topStories);
+    setListenCategory('All');
+    setListenStartId(topStories[0].id);
+    setListenOpen(true);
+    setHeaderVisible(true);
+    announce(copy.digest);
   };
 
   const handleAddKeyword = (e: FormEvent<HTMLFormElement>) => {
@@ -709,6 +835,7 @@ function NewsroomApp() {
       return next;
     });
     setKeywordInput('');
+    announce(copy.addKeyword);
   };
 
   const handleRemoveKeyword = (target: string) => {
@@ -717,6 +844,43 @@ function NewsroomApp() {
       const next = prev.filter((k) => k.toLowerCase() !== targetLower);
       keywordsRef.current = next;
       saveKeywords(next);
+      return next;
+    });
+  };
+
+  const handleAddMuted = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const parts = mutedInput
+      .split(',')
+      .map((part) => normalizeKeyword(part))
+      .filter(Boolean);
+    if (parts.length === 0) return;
+
+    setMuted((prev) => {
+      const seen = new Set(prev.map((k) => k.toLowerCase()));
+      const additions: string[] = [];
+      for (const part of parts) {
+        const lower = part.toLowerCase();
+        if (seen.has(lower)) continue;
+        seen.add(lower);
+        additions.push(part);
+      }
+      if (additions.length === 0) return prev;
+      const next = [...additions, ...prev].slice(0, 60);
+      mutedRef.current = next;
+      saveMuted(next);
+      return next;
+    });
+    setMutedInput('');
+    announce(copy.activityTabs.muted);
+  };
+
+  const handleRemoveMuted = (target: string) => {
+    const targetLower = target.toLowerCase();
+    setMuted((prev) => {
+      const next = prev.filter((k) => k.toLowerCase() !== targetLower);
+      mutedRef.current = next;
+      saveMuted(next);
       return next;
     });
   };
@@ -1067,7 +1231,9 @@ function NewsroomApp() {
       readsRef.current,
       keywordsRef.current,
     );
-    const base = applyHideDisliked ? list.filter((s) => activeVotes[s.id] !== 'dislike') : list;
+    const activeMuted = mutedRef.current;
+    const unmuted = applyHideDisliked ? list.filter((s) => !isStoryMuted(s, activeMuted)) : list;
+    const base = applyHideDisliked ? unmuted.filter((s) => activeVotes[s.id] !== 'dislike') : unmuted;
     const scored = base.map((story) => ({
       story,
       score: scoreStory(story, activeProfile, globalSignalsRef.current),
@@ -1085,13 +1251,14 @@ function NewsroomApp() {
     return eligible.map((entry) => entry.story);
   };
 
-  // Recompute full display order ONLY on initial load, tab change, search change, keyword change, or new feed edition.
+  // Recompute full display order ONLY on initial load, tab change, search change, keyword/muted change, or new feed edition.
   // Never re-sort already-visible stories in place when voting or saving!
   const followedKeywordsKey = keywords.map((k) => k.toLowerCase()).join('|');
-  const editionKey = `${tab}|${activityFilter}|${query.trim().toLowerCase()}|${followedKeywordsKey}|${updatedAt}|${stories.length}|${stories[0]?.id ?? ''}`;
+  const mutedKey = muted.map((m) => m.toLowerCase()).join('|');
+  const editionKey = `${tab}|${activityFilter}|${query.trim().toLowerCase()}|${followedKeywordsKey}|${mutedKey}|${updatedAt}|${stories.length}|${stories[0]?.id ?? ''}`;
   useEffect(() => {
     if (tab === 'Saved') {
-      if (activityFilter === 'keywords') {
+      if (activityFilter === 'keywords' || activityFilter === 'muted') {
         setOrderedIds([]);
         storiesFingerprintRef.current = editionKey;
         return;
@@ -1227,7 +1394,32 @@ function NewsroomApp() {
       .filter((s): s is Story => Boolean(s));
   }, [orderedIds, tab, activityFilter, activityById, savedIds, votes, storiesById]);
 
+  // Support opening shared /?story=<id> deep links once stories are loaded.
+  useEffect(() => {
+    if (deepLinkHandledRef.current || stories.length === 0) return;
+    deepLinkHandledRef.current = true;
+    try {
+      const storyParam = new URLSearchParams(window.location.search).get('story');
+      if (storyParam && activityById.has(storyParam)) {
+        setSelectedStoryId(storyParam);
+      }
+    } catch {
+      // Ignore URL parsing errors.
+    }
+  }, [stories.length, activityById]);
+
+  // Clear custom Top 5 digest queue when the audio bar closes or switches category.
+  useEffect(() => {
+    if (!listenOpen) {
+      setDigestQueue(null);
+    }
+  }, [listenOpen]);
+
   const listenQueue = useMemo(() => {
+    if (digestQueue && digestQueue.length > 0 && listenOpen) {
+      listenQueueRef.current = digestQueue;
+      return digestQueue;
+    }
     if (!listenCategory) {
       listenQueueRef.current = [];
       return [];
@@ -1265,14 +1457,121 @@ function NewsroomApp() {
     listenQueueRef.current = ranked;
     return ranked;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [listenCategory, stories.length, listenStartId, tab]);
+  }, [listenCategory, stories.length, listenStartId, tab, digestQueue, listenOpen]);
 
-  const visibleStories = useMemo(
-    () => filteredStories.slice(0, visibleCount),
-    [filteredStories, visibleCount],
+  // Cluster duplicate coverage of the same event on feed tabs (leave Activity lists unclustered).
+  const clusteredStories = useMemo(() => {
+    if (tab === 'Saved') {
+      return filteredStories.map((primary) => ({ primary, related: [] as Story[] }));
+    }
+    return clusterStories(filteredStories);
+  }, [filteredStories, tab]);
+
+  const visibleClusters = useMemo(
+    () => clusteredStories.slice(0, visibleCount),
+    [clusteredStories, visibleCount],
   );
 
-  const hasMore = visibleStories.length < filteredStories.length;
+  const visibleStories = useMemo(
+    () => visibleClusters.map((c) => c.primary),
+    [visibleClusters],
+  );
+
+  const digestCandidates = useMemo(
+    () =>
+      rankListWithProfile(
+        stories,
+        true,
+        votes,
+        savedStories,
+        signals,
+      ).slice(0, 5),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [stories, votes, savedStories, signals, keywords, muted],
+  );
+
+  // Reset keyboard focus index when switching tabs or searching.
+  useEffect(() => {
+    setFocusedIndex(-1);
+  }, [tab, query, activityFilter]);
+
+  // Desktop keyboard shortcuts: j/k navigate, Enter open, s save, l like, d dislike, / search.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (selectedStoryId || digestOpen) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) {
+        return;
+      }
+
+      if (e.key === '/') {
+        e.preventDefault();
+        setSearchOpen(true);
+        setHeaderVisible(true);
+        return;
+      }
+      if (visibleStories.length === 0) return;
+
+      if (e.key === 'j' || e.key === 'J') {
+        e.preventDefault();
+        setFocusedIndex((prev) => {
+          const next = Math.min(visibleStories.length - 1, prev + 1);
+          const id = visibleStories[next]?.id;
+          if (id) {
+            document.querySelector(`[data-story-id="${id}"]`)?.scrollIntoView({ block: 'nearest' });
+          }
+          return next;
+        });
+      } else if (e.key === 'k' || e.key === 'K') {
+        e.preventDefault();
+        setFocusedIndex((prev) => {
+          const next = Math.max(0, prev <= 0 ? 0 : prev - 1);
+          const id = visibleStories[next]?.id;
+          if (id) {
+            document.querySelector(`[data-story-id="${id}"]`)?.scrollIntoView({ block: 'nearest' });
+          }
+          return next;
+        });
+      } else if (e.key === 'Enter' && focusedIndex >= 0 && visibleStories[focusedIndex]) {
+        e.preventDefault();
+        handleOpenStory(visibleStories[focusedIndex]);
+      } else if ((e.key === 's' || e.key === 'S') && focusedIndex >= 0 && visibleStories[focusedIndex]) {
+        e.preventDefault();
+        handleToggleSave(visibleStories[focusedIndex]);
+        announce(copy.saved);
+      } else if ((e.key === 'l' || e.key === 'L') && focusedIndex >= 0 && visibleStories[focusedIndex]) {
+        e.preventDefault();
+        handleLike(visibleStories[focusedIndex]);
+        announce(copy.like);
+      } else if ((e.key === 'd' || e.key === 'D') && focusedIndex >= 0 && visibleStories[focusedIndex]) {
+        e.preventDefault();
+        handleDislike(visibleStories[focusedIndex]);
+        announce(copy.dislike);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visibleStories, focusedIndex, selectedStoryId, digestOpen, copy.saved, copy.like, copy.dislike]);
+
+  const hasMore = visibleClusters.length < clusteredStories.length;
+
+  // Show a subtle "New since your last visit" divider only when returning after >= 10 min.
+  const showLastVisitDividerAfterIdx = useMemo(() => {
+    if (tab === 'Saved' || query.trim().length > 0 || previousVisitAt <= 0) return -1;
+    if (Date.now() - previousVisitAt < 10 * 60 * 1000) return -1;
+    let lastNewIdx = -1;
+    for (let i = 0; i < visibleClusters.length; i += 1) {
+      const ms = Date.parse(visibleClusters[i].primary.publishedAt) || 0;
+      if (ms > previousVisitAt) {
+        lastNewIdx = i;
+      }
+    }
+    if (lastNewIdx === -1 || lastNewIdx >= visibleClusters.length - 1) return -1;
+    return lastNewIdx;
+  }, [tab, query, previousVisitAt, visibleClusters]);
 
   useEffect(() => {
     const sentinel = sentinelRef.current;
@@ -1410,7 +1709,19 @@ function NewsroomApp() {
                 Newsroom
               </h1>
 
-              <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+              <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setDigestOpen(true)}
+                  aria-label={copy.digest}
+                  title={copy.digest}
+                  className="flex h-9 w-9 items-center justify-center text-neutral-700 hover:text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-300 dark:hover:text-blue-400 dark:focus-visible:outline-blue-400"
+                >
+                  <ListOrdered size={20} strokeWidth={1.75} />
+                </button>
+
+                <PWAInstallButton lang={lang} />
+
                 <button
                   type="button"
                   onClick={handleToggleGlobalLang}
@@ -1557,6 +1868,11 @@ function NewsroomApp() {
               })}
             </nav>
           )}
+          <OfflineBanner lang={lang} />
+        </div>
+
+        <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+          {srAnnouncement}
         </div>
 
         <main>
@@ -1610,7 +1926,7 @@ function NewsroomApp() {
                   aria-label={copy.tabs.Saved}
                   className="flex items-center gap-6 overflow-x-auto border-b border-neutral-200 dark:border-neutral-800 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
                 >
-                  {(['saved', 'liked', 'disliked', 'keywords'] as const).map((key) => {
+                  {(['saved', 'liked', 'disliked', 'keywords', 'muted'] as const).map((key) => {
                     const active = activityFilter === key;
                     return (
                       <button
@@ -1685,7 +2001,60 @@ function NewsroomApp() {
                     </ul>
                   )}
                 </section>
-              ) : visibleStories.length === 0 ? (
+              ) : tab === 'Saved' && activityFilter === 'muted' ? (
+                <section className="py-6 sm:py-8">
+                  <form onSubmit={handleAddMuted} className="flex items-center gap-2.5">
+                    <input
+                      type="text"
+                      value={mutedInput}
+                      onChange={(e) => setMutedInput(e.target.value)}
+                      placeholder={copy.mutedPlaceholder}
+                      aria-label={copy.mutedPlaceholder}
+                      maxLength={120}
+                      className="min-w-0 flex-1 border border-neutral-300 bg-transparent px-3.5 py-2.5 text-sm text-neutral-950 placeholder:text-neutral-400 focus:border-blue-700 focus:outline-none dark:border-neutral-700 dark:text-neutral-50 dark:placeholder:text-neutral-500 dark:focus:border-blue-400"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!mutedInput.trim()}
+                      className="shrink-0 bg-neutral-950 px-5 py-2.5 text-sm font-medium text-white hover:bg-neutral-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 disabled:opacity-40 dark:bg-neutral-100 dark:text-neutral-950 dark:hover:bg-neutral-300 dark:focus-visible:outline-blue-400"
+                    >
+                      {copy.addKeyword}
+                    </button>
+                  </form>
+
+                  <p className="mt-3 text-xs text-neutral-500 dark:text-neutral-400">
+                    {copy.mutedHint}
+                  </p>
+
+                  {muted.length === 0 ? (
+                    <p className="py-12 text-sm text-neutral-500 dark:text-neutral-400">
+                      {copy.emptyMuted}
+                    </p>
+                  ) : (
+                    <ul className="mt-5 divide-y divide-neutral-200 border-t border-neutral-200 dark:divide-neutral-800 dark:border-neutral-800">
+                      {muted.map((term) => (
+                        <li
+                          key={term.toLowerCase()}
+                          className="flex items-center justify-between gap-4 py-3.5"
+                        >
+                          <span className="min-w-0 break-words text-sm font-medium text-neutral-950 dark:text-neutral-50">
+                            {term}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveMuted(term)}
+                            aria-label={`${copy.removeKeyword} ${term}`}
+                            title={copy.removeKeyword}
+                            className="shrink-0 p-1 text-neutral-400 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-500 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400"
+                          >
+                            <X size={16} strokeWidth={1.75} />
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
+              ) : visibleClusters.length === 0 ? (
                 <p className="py-16 text-sm text-neutral-500 dark:text-neutral-400">
                   {tab === 'Saved'
                     ? activityFilter === 'saved'
@@ -1697,48 +2066,67 @@ function NewsroomApp() {
                 </p>
               ) : (
                 <>
-              <div className="divide-y divide-neutral-200 dark:divide-neutral-800">
-                {visibleStories.map((story) => (
-                  <StoryBlock
-                    key={story.id}
-                    story={story}
-                    uiLang={lang}
-                    displayLang={cardLangOverrides[story.id] ?? lang}
-                    vote={votes[story.id]}
-                    isSaved={savedIds.has(story.id)}
-                    isTranslating={translatingIds.has(story.id)}
-                    isAudioActive={activeAudioStoryId === story.id}
-                    onOpenStory={handleOpenStory}
-                    onOpenOriginal={handleOpenOriginal}
-                    onLike={handleLike}
-                    onDislike={handleDislike}
-                    onToggleSave={handleToggleSave}
-                    onTranslateCard={handleTranslateCard}
-                    onPlayCard={handlePlayCard}
-                  />
-                ))}
-              </div>
+                  <div className="divide-y divide-neutral-200 dark:divide-neutral-800">
+                    {visibleClusters.map((cluster, idx) => (
+                      <div key={cluster.primary.id}>
+                        <StoryBlock
+                          story={cluster.primary}
+                          relatedStories={cluster.related}
+                          uiLang={lang}
+                          displayLang={cardLangOverrides[cluster.primary.id] ?? lang}
+                          vote={votes[cluster.primary.id]}
+                          isSaved={savedIds.has(cluster.primary.id)}
+                          isRead={Boolean(reads[cluster.primary.id])}
+                          isFocused={focusedIndex === idx}
+                          isTranslating={translatingIds.has(cluster.primary.id)}
+                          isAudioActive={activeAudioStoryId === cluster.primary.id}
+                          onOpenStory={handleOpenStory}
+                          onOpenOriginal={handleOpenOriginal}
+                          onLike={handleLike}
+                          onDislike={handleDislike}
+                          onToggleSave={handleToggleSave}
+                          onTranslateCard={handleTranslateCard}
+                          onPlayCard={handlePlayCard}
+                        />
+                        {idx === showLastVisitDividerAfterIdx && (
+                          <div className="flex items-center gap-3 border-t border-blue-700/40 py-2 text-[11px] font-medium uppercase tracking-wide text-blue-700 dark:border-blue-400/40 dark:text-blue-400">
+                            <span>{copy.newSinceVisit}</span>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
 
-              {hasMore && (
-                <div
-                  ref={sentinelRef}
-                  className="flex justify-center border-t border-neutral-200 py-8 dark:border-neutral-800"
-                >
-                  <button
-                    type="button"
-                    onClick={() => setVisibleCount((prev) => prev + PAGE_SIZE)}
-                    aria-label={copy.loadMore}
-                    className="flex h-10 w-10 items-center justify-center focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:focus-visible:outline-blue-400"
-                  >
-                    <Spinner size="md" label={copy.loadMore} />
-                  </button>
-                </div>
-              )}
+                  {hasMore && (
+                    <div
+                      ref={sentinelRef}
+                      className="flex justify-center border-t border-neutral-200 py-8 dark:border-neutral-800"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setVisibleCount((prev) => prev + PAGE_SIZE)}
+                        aria-label={copy.loadMore}
+                        className="flex h-10 w-10 items-center justify-center focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:focus-visible:outline-blue-400"
+                      >
+                        <Spinner size="md" label={copy.loadMore} />
+                      </button>
+                    </div>
+                  )}
                 </>
               )}
             </>
           )}
         </main>
+
+        <DigestModal
+          open={digestOpen}
+          stories={digestCandidates}
+          uiLang={lang}
+          categoryLabels={copy.categories}
+          onClose={() => setDigestOpen(false)}
+          onOpenStory={handleOpenStory}
+          onListenDigest={handleListenDigest}
+        />
 
         <footer className="mt-8 border-t border-neutral-200 pt-6 text-xs text-neutral-500 dark:border-neutral-800 dark:text-neutral-400">
           <p>

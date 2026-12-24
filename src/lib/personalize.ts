@@ -313,6 +313,59 @@ export function saveKeywords(keywords: string[]): void {
   }
 }
 
+const MUTED_KEY = 'newsroom-muted';
+const LAST_VISIT_KEY = 'newsroom-last-visit';
+
+export function loadMuted(): string[] {
+  try {
+    const raw = window.localStorage.getItem(MUTED_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of parsed) {
+      if (typeof item !== 'string') continue;
+      const clean = normalizeKeyword(item);
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(clean);
+      if (out.length >= 60) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function saveMuted(muted: string[]): void {
+  try {
+    window.localStorage.setItem(MUTED_KEY, JSON.stringify(muted.slice(0, 60)));
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+export function loadPreviousVisitAt(): number {
+  try {
+    const raw = window.localStorage.getItem(LAST_VISIT_KEY);
+    const ts = raw ? Number(raw) : 0;
+    return Number.isFinite(ts) && ts > 0 ? ts : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function markCurrentVisit(now = Date.now()): void {
+  try {
+    window.localStorage.setItem(LAST_VISIT_KEY, String(now));
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -337,6 +390,22 @@ function matchesFollowedKeyword(text: string, keywordLower: string, keywordStem:
     if (stemPattern.test(hay)) return true;
   }
 
+  return false;
+}
+
+export function isStoryMuted(
+  story: Pick<Story, 'headline' | 'headlineHi' | 'summaryEn' | 'summaryHi' | 'source' | 'category'>,
+  mutedTerms: string[],
+): boolean {
+  if (mutedTerms.length === 0) return false;
+  const combined = `${story.headline} ${story.headlineHi} ${story.summaryEn} ${story.summaryHi} ${story.source} ${story.category}`;
+  for (const term of mutedTerms) {
+    const lower = normalizeKeyword(term).toLowerCase();
+    if (!lower) continue;
+    if (matchesFollowedKeyword(combined, lower, stemToken(lower))) {
+      return true;
+    }
+  }
   return false;
 }
 

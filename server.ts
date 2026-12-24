@@ -29,14 +29,19 @@ import {
   translateStoriesToHindi,
 } from './server/summarize.ts';
 import { fetchArticleDetails } from './server/article.ts';
+import { loadJsonCache, saveJsonCache } from './server/cache.ts';
+import { createRateLimiter } from './server/rateLimit.ts';
 import { resolveVoice, synthesizeStoryAudio } from './server/tts.ts';
 
-const articleHiCache = new Map<string, string[]>();
 const MAX_ARTICLE_HI_CACHE = 80;
+const articleHiCache = new Map<string, string[]>(
+  Object.entries(loadJsonCache<Record<string, string[]>>('articles-hi.json', {})).slice(-MAX_ARTICLE_HI_CACHE),
+);
 
 const PORT = Number.parseInt(process.env.PORT ?? '3000', 10) || 3000;
 const ONE_HOUR_MS = 60 * 60 * 1000;
 const CLOCK_SKEW_BUFFER_MS = 5 * 1000;
+const SCHEDULE_CHECK_MS = 15 * 60 * 1000;
 const FALLBACK_RETRY_MS = 2 * 60 * 1000;
 const READ_CACHE_MS = 15 * 1000;
 const MAX_TRANSLATE_IDS = 45;
@@ -61,8 +66,100 @@ let lastFirestoreReadMs = 0;
 let lastSignalsReadMs = 0;
 let lastFailedRefreshMs = 0;
 
-const translationCache = new Map<string, { headlineHi: string; summaryHi: string }>();
+const translationCache = new Map<string, { headlineHi: string; summaryHi: string }>(
+  Object.entries(
+    loadJsonCache<Record<string, { headlineHi: string; summaryHi: string }>>('translations.json', {}),
+  ).slice(-MAX_TRANSLATION_CACHE),
+);
 const inFlightTranslations = new Map<string, Promise<Record<string, { headlineHi: string; summaryHi: string }>>>();
+
+let persistTranslationsTimer: ReturnType<typeof setTimeout> | null = null;
+let persistArticlesTimer: ReturnType<typeof setTimeout> | null = null;
+
+function schedulePersistTranslations() {
+  if (persistTranslationsTimer) return;
+  persistTranslationsTimer = setTimeout(() => {
+    persistTranslationsTimer = null;
+    saveJsonCache('translations.json', Object.fromEntries(translationCache.entries()));
+  }, 1500);
+  if (typeof persistTranslationsTimer.unref === 'function') persistTranslationsTimer.unref();
+}
+
+function schedulePersistArticles() {
+  if (persistArticlesTimer) return;
+  persistArticlesTimer = setTimeout(() => {
+    persistArticlesTimer = null;
+    saveJsonCache('articles-hi.json', Object.fromEntries(articleHiCache.entries()));
+  }, 1500);
+  if (typeof persistArticlesTimer.unref === 'function') persistArticlesTimer.unref();
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function getSafeBaseUrl(req: express.Request): string {
+  const envUrl = process.env.APP_URL?.trim();
+  if (envUrl && /^https?:\/\/[^/]+/i.test(envUrl)) {
+    return envUrl.replace(/\/$/, '');
+  }
+  const protoHeader = req.headers['x-forwarded-proto'];
+  const proto = typeof protoHeader === 'string' && protoHeader.split(',')[0].trim() === 'https'
+    ? 'https'
+    : 'http';
+  const hostHeader = req.headers['x-forwarded-host'] ?? req.headers.host ?? `localhost:${PORT}`;
+  const host = String(hostHeader).split(',')[0].trim().replace(/[^a-zA-Z0-9.:-]/g, '');
+  return `${proto}://${host || `localhost:${PORT}`}`;
+}
+
+function injectStoryMeta(
+  html: string,
+  story: Story,
+  pageUrl: string,
+): string {
+  const title = escapeHtmlAttr(`${story.headline} — Newsroom`);
+  const desc = escapeHtmlAttr((story.summaryEn || `${story.source} via Newsroom`).slice(0, 180));
+  const safeUrl = escapeHtmlAttr(pageUrl);
+  return html
+    .replace(/<title>[\s\S]*?<\/title>/i, () => `<title>${title}</title>`)
+    .replace(
+      /<meta\s+name="description"\s+content="[^"]*"\s*\/?>/i,
+      () => `<meta name="description" content="${desc}" />`,
+    )
+    .replace(
+      /<meta\s+property="og:title"\s+content="[^"]*"\s*\/?>/i,
+      () => `<meta property="og:title" content="${title}" />`,
+    )
+    .replace(
+      /<meta\s+property="og:description"\s+content="[^"]*"\s*\/?>/i,
+      () => `<meta property="og:description" content="${desc}" />`,
+    )
+    .replace(
+      /<meta\s+name="twitter:title"\s+content="[^"]*"\s*\/?>/i,
+      () => `<meta name="twitter:title" content="${title}" />`,
+    )
+    .replace(
+      /<meta\s+name="twitter:description"\s+content="[^"]*"\s*\/?>/i,
+      () => `<meta name="twitter:description" content="${desc}" />`,
+    )
+    .replace(
+      /<\/head>/i,
+      () => `  <meta property="og:url" content="${safeUrl}" />\n    <link rel="canonical" href="${safeUrl}" />\n  </head>`,
+    );
+}
 
 function applyCachedTranslations(stories: Story[]): Story[] {
   if (translationCache.size === 0) return stories;
@@ -85,6 +182,7 @@ function storeTranslation(id: string, value: { headlineHi: string; summaryHi: st
     if (oldestKey) translationCache.delete(oldestKey);
   }
   translationCache.set(id, value);
+  schedulePersistTranslations();
 }
 
 async function getGlobalSignals(): Promise<CategorySignals> {
@@ -217,7 +315,36 @@ function toResponse(
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '16kb' }));
+
+  const signalLimiter = createRateLimiter({ windowMs: 60_000, max: 60, name: 'signal' });
+  const translateLimiter = createRateLimiter({ windowMs: 60_000, max: 30, name: 'translate' });
+  const ttsLimiter = createRateLimiter({ windowMs: 60_000, max: 25, name: 'tts' });
+  const articleLimiter = createRateLimiter({ windowMs: 60_000, max: 40, name: 'article' });
+
+  // Dynamic XML sitemap listing home page and recent stories for search engines.
+  app.get('/sitemap.xml', async (req, res) => {
+    const baseUrl = getSafeBaseUrl(req);
+    const saved = await getSavedEdition();
+    const urls: string[] = [
+      `<url><loc>${escapeXml(`${baseUrl}/`)}</loc><changefreq>hourly</changefreq><priority>1.0</priority></url>`,
+    ];
+    for (const story of (saved?.stories ?? []).slice(0, 200)) {
+      if (!VALID_STORY_ID.test(story.id)) continue;
+      const lastmod = !Number.isNaN(Date.parse(story.publishedAt))
+        ? `<lastmod>${escapeXml(new Date(story.publishedAt).toISOString())}</lastmod>`
+        : '';
+      urls.push(
+        `<url><loc>${escapeXml(`${baseUrl}/?story=${encodeURIComponent(story.id)}`)}</loc>${lastmod}<changefreq>daily</changefreq><priority>0.6</priority></url>`,
+      );
+    }
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=600');
+    res.send(
+      `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join('\n')}\n</urlset>`,
+    );
+  });
 
   app.get('/api/news', async (_req, res) => {
     const [saved, globalSignals] = await Promise.all([getSavedEdition(), getGlobalSignals()]);
@@ -256,7 +383,7 @@ async function startServer() {
     res.json(toResponse(saved, false, globalSignals));
   });
 
-  app.post('/api/signal', async (req, res) => {
+  app.post('/api/signal', signalLimiter, async (req, res) => {
     const body = req.body as { category?: unknown; action?: unknown } | undefined;
     const category = body?.category as Category | undefined;
     const action = body?.action as SignalAction | undefined;
@@ -286,7 +413,7 @@ async function startServer() {
     res.json({ globalSignals: memorySignals });
   });
 
-  app.post('/api/translate', async (req, res) => {
+  app.post('/api/translate', translateLimiter, async (req, res) => {
     const body = req.body as {
       ids?: unknown;
       items?: unknown;
@@ -385,7 +512,7 @@ async function startServer() {
     res.json({ translations });
   });
 
-  app.post('/api/tts', async (req, res) => {
+  app.post('/api/tts', ttsLimiter, async (req, res) => {
     const body = req.body as { id?: unknown; lang?: unknown; voice?: unknown } | undefined;
     const id = typeof body?.id === 'string' && VALID_STORY_ID.test(body.id) ? body.id : '';
     const lang: Language = body?.lang === 'hi' ? 'hi' : 'en';
@@ -455,7 +582,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/article', async (req, res) => {
+  app.post('/api/article', articleLimiter, async (req, res) => {
     const body = req.body as { id?: unknown; lang?: unknown } | undefined;
     const id = typeof body?.id === 'string' && VALID_STORY_ID.test(body.id) ? body.id : '';
     const lang: Language = body?.lang === 'hi' ? 'hi' : 'en';
@@ -489,6 +616,7 @@ async function startServer() {
             if (oldest) articleHiCache.delete(oldest);
           }
           articleHiCache.set(story.id, hiParagraphs);
+          schedulePersistArticles();
           paragraphs = hiParagraphs;
           translated = true;
         }
@@ -513,16 +641,75 @@ async function startServer() {
       server: { middlewareMode: true },
       appType: 'spa',
     });
+
+    // Inject dynamic OpenGraph / Twitter meta tags for shared /?story=<id> deep links.
+    app.get('/', async (req, res, next) => {
+      const rawStoryId = typeof req.query.story === 'string' ? req.query.story : '';
+      if (!rawStoryId || !VALID_STORY_ID.test(rawStoryId)) {
+        next();
+        return;
+      }
+      try {
+        const saved = await getSavedEdition();
+        const story = saved?.stories.find((s) => s.id === rawStoryId);
+        if (!story) {
+          next();
+          return;
+        }
+        const template = fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'utf8');
+        const transformed = await vite.transformIndexHtml(req.originalUrl, template);
+        const pageUrl = `${getSafeBaseUrl(req)}/?story=${encodeURIComponent(story.id)}`;
+        res.status(200).set({ 'Content-Type': 'text/html; charset=utf-8' }).end(injectStoryMeta(transformed, story, pageUrl));
+      } catch {
+        next();
+      }
+    });
+
     app.use(vite.middlewares);
   } else if (fs.existsSync(distDir)) {
-    app.use(express.static(distDir));
-    app.get('*', (req, res, next) => {
+    app.use(express.static(distDir, { index: false }));
+    app.get('*', async (req, res, next) => {
       if (req.path.startsWith('/api/')) {
         next();
         return;
       }
-      res.sendFile(path.resolve(distDir, 'index.html'));
+      const indexPath = path.resolve(distDir, 'index.html');
+      const rawStoryId = typeof req.query.story === 'string' ? req.query.story : '';
+      if (rawStoryId && VALID_STORY_ID.test(rawStoryId)) {
+        try {
+          const saved = await getSavedEdition();
+          const story = saved?.stories.find((s) => s.id === rawStoryId);
+          if (story) {
+            const template = fs.readFileSync(indexPath, 'utf8');
+            const pageUrl = `${getSafeBaseUrl(req)}/?story=${encodeURIComponent(story.id)}`;
+            res.status(200).set({ 'Content-Type': 'text/html; charset=utf-8' }).end(injectStoryMeta(template, story, pageUrl));
+            return;
+          }
+        } catch {
+          // Fall through to default index.html.
+        }
+      }
+      res.sendFile(indexPath);
     });
+  }
+
+  // Scheduled background hourly refresh check (keeps news fresh even between visits).
+  const scheduleTimer = setInterval(async () => {
+    try {
+      if (inFlightRefresh) return;
+      const saved = await getSavedEdition();
+      const now = Date.now();
+      const inBackoff = lastFailedRefreshMs > 0 && now - lastFailedRefreshMs < FALLBACK_RETRY_MS;
+      if (inBackoff) return;
+      if (!saved || now - saved.updatedAtMs >= ONE_HOUR_MS + CLOCK_SKEW_BUFFER_MS) {
+        await startSingleFlightRefresh(saved);
+      }
+    } catch {
+      // Errors are logged inside runRefresh.
+    }
+  }, SCHEDULE_CHECK_MS);
+  if (typeof scheduleTimer.unref === 'function') {
+    scheduleTimer.unref();
   }
 
   app.listen(PORT, '0.0.0.0', () => {
