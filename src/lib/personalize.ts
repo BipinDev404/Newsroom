@@ -31,6 +31,7 @@ export interface ReadSignalRecord {
   summaryEn: string;
   intent: ReadIntent;
   at: number;
+  category?: Story['category'];
 }
 
 export interface SignalRecord {
@@ -562,3 +563,179 @@ export function scoreStory(
 
   return recencyBoost + combinedBase + followBoost;
 }
+
+const READING_META_KEY = 'newsroom-reading-meta';
+const MAX_ACTIVE_DAYS = 730;
+const DAY_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export interface ReadingMeta {
+  activeDays: string[];
+  lifetimeCount: number;
+}
+
+export interface CategoryStat {
+  category: Story['category'];
+  count: number;
+  percent: number;
+}
+
+export interface DayActivity {
+  dateKey: string;
+  label: string;
+  active: boolean;
+  isToday: boolean;
+}
+
+export interface ReadingStats {
+  totalRead: number;
+  readToday: number;
+  currentStreak: number;
+  longestStreak: number;
+  preferredCategories: CategoryStat[];
+  last7Days: DayActivity[];
+}
+
+export function toLocalDayKey(ms: number): string {
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function dayKeyToOrdinal(dayKey: string): number {
+  const [y, m, d] = dayKey.split('-').map(Number);
+  return Math.floor(Date.UTC(y, m - 1, d) / 86_400_000);
+}
+
+export function loadReadingMeta(): ReadingMeta {
+  try {
+    const raw = window.localStorage.getItem(READING_META_KEY);
+    if (!raw) return { activeDays: [], lifetimeCount: 0 };
+    const parsed = JSON.parse(raw) as Partial<ReadingMeta>;
+    const activeDays = Array.isArray(parsed.activeDays)
+      ? [...new Set(parsed.activeDays.filter((d): d is string => typeof d === 'string' && DAY_KEY_RE.test(d)))].sort().slice(-MAX_ACTIVE_DAYS)
+      : [];
+    const lifetimeCount =
+      typeof parsed.lifetimeCount === 'number' && Number.isFinite(parsed.lifetimeCount) && parsed.lifetimeCount >= 0
+        ? Math.trunc(parsed.lifetimeCount)
+        : 0;
+    return { activeDays, lifetimeCount };
+  } catch {
+    return { activeDays: [], lifetimeCount: 0 };
+  }
+}
+
+export function saveReadingMeta(meta: ReadingMeta): void {
+  try {
+    const activeDays = [...new Set(meta.activeDays.filter((d) => DAY_KEY_RE.test(d)))]
+      .sort()
+      .slice(-MAX_ACTIVE_DAYS);
+    window.localStorage.setItem(
+      READING_META_KEY,
+      JSON.stringify({
+        activeDays,
+        lifetimeCount: Math.max(0, Math.trunc(meta.lifetimeCount)),
+      }),
+    );
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+export function computeReadingStats(
+  reads: Record<string, ReadSignalRecord>,
+  storyLookup: Map<string, Pick<Story, 'category'>>,
+  meta: ReadingMeta,
+  lang: 'en' | 'hi',
+  now = Date.now(),
+): ReadingStats {
+  const readEntries = Object.values(reads);
+  const todayKey = toLocalDayKey(now);
+  const todayOrdinal = dayKeyToOrdinal(todayKey);
+
+  const activeDaySet = new Set<string>(meta.activeDays.filter((d) => DAY_KEY_RE.test(d)));
+  const categoryCounts = new Map<Story['category'], number>();
+  let readToday = 0;
+
+  for (const record of readEntries) {
+    if (record.at > 0) {
+      const key = toLocalDayKey(record.at);
+      activeDaySet.add(key);
+      if (key === todayKey) readToday += 1;
+    }
+    const category = record.category ?? storyLookup.get(record.id)?.category;
+    if (category) {
+      categoryCounts.set(category, (categoryCounts.get(category) ?? 0) + 1);
+    }
+  }
+
+  const ordinals = [...activeDaySet]
+    .map(dayKeyToOrdinal)
+    .filter((n) => Number.isFinite(n) && n <= todayOrdinal)
+    .sort((a, b) => a - b);
+
+  let longestStreak = 0;
+  let running = 0;
+  for (let i = 0; i < ordinals.length; i += 1) {
+    if (i > 0 && ordinals[i] - ordinals[i - 1] === 1) {
+      running += 1;
+    } else {
+      running = 1;
+    }
+    if (running > longestStreak) longestStreak = running;
+  }
+
+  let currentStreak = 0;
+  if (ordinals.length > 0) {
+    const lastOrd = ordinals[ordinals.length - 1];
+    // Streak stays active if the reader read today or yesterday.
+    if (todayOrdinal - lastOrd <= 1) {
+      currentStreak = 1;
+      for (let i = ordinals.length - 1; i > 0; i -= 1) {
+        if (ordinals[i] - ordinals[i - 1] === 1) {
+          currentStreak += 1;
+        } else {
+          break;
+        }
+      }
+    }
+  }
+
+  const categorizedTotal = [...categoryCounts.values()].reduce((sum, n) => sum + n, 0);
+  const preferredCategories: CategoryStat[] = [...categoryCounts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 3)
+    .map(([category, count]) => ({
+      category,
+      count,
+      percent: categorizedTotal > 0 ? Math.round((count / categorizedTotal) * 100) : 0,
+    }));
+
+  const dayFormatter = new Intl.DateTimeFormat(lang === 'hi' ? 'hi-IN' : 'en-US', {
+    weekday: 'narrow',
+  });
+  const last7Days: DayActivity[] = [];
+  for (let offset = 6; offset >= 0; offset -= 1) {
+    const d = new Date(now);
+    d.setHours(12, 0, 0, 0);
+    d.setDate(d.getDate() - offset);
+    const key = toLocalDayKey(d.getTime());
+    last7Days.push({
+      dateKey: key,
+      label: dayFormatter.format(d),
+      active: activeDaySet.has(key),
+      isToday: offset === 0,
+    });
+  }
+
+  return {
+    totalRead: Math.max(readEntries.length, meta.lifetimeCount),
+    readToday,
+    currentStreak,
+    longestStreak,
+    preferredCategories,
+    last7Days,
+  };
+}
+

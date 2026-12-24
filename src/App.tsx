@@ -12,13 +12,16 @@ import { ArticleDetail } from './components/ArticleDetail';
 import { DigestModal } from './components/DigestModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { OfflineBanner, PWAInstallButton } from './components/PWAControls';
+import { ReadingStatsCard } from './components/ReadingStatsCard';
 import { clusterStories } from './lib/cluster';
 import {
   buildPreferenceProfile,
+  computeReadingStats,
   isStoryMuted,
   loadKeywords,
   loadMuted,
   loadPreviousVisitAt,
+  loadReadingMeta,
   loadReads,
   loadSavedStories,
   loadSignals,
@@ -27,12 +30,15 @@ import {
   normalizeKeyword,
   saveKeywords,
   saveMuted,
+  saveReadingMeta,
   saveReads,
   saveSavedStories,
   saveSignals,
   saveVotes,
   scoreStory,
+  toLocalDayKey,
   type ReadIntent,
+  type ReadingMeta,
   type ReadSignalRecord,
   type SignalRecord,
   type StorySnapshot,
@@ -542,6 +548,7 @@ function NewsroomApp() {
   const [savedStories, setSavedStories] = useState<StorySnapshot[]>(() => loadSavedStories());
   const [signals, setSignals] = useState<Record<string, SignalRecord>>(() => loadSignals());
   const [reads, setReads] = useState<Record<string, ReadSignalRecord>>(() => loadReads());
+  const [readingMeta, setReadingMeta] = useState<ReadingMeta>(() => loadReadingMeta());
   const [keywords, setKeywords] = useState<string[]>(() => loadKeywords());
   const [keywordInput, setKeywordInput] = useState('');
   const [muted, setMuted] = useState<string[]>(() => loadMuted());
@@ -569,6 +576,7 @@ function NewsroomApp() {
   const savedStoriesRef = useRef<StorySnapshot[]>(savedStories);
   const signalsRef = useRef<Record<string, SignalRecord>>(signals);
   const readsRef = useRef<Record<string, ReadSignalRecord>>(reads);
+  const readingMetaRef = useRef<ReadingMeta>(readingMeta);
   const keywordsRef = useRef<string[]>(keywords);
   const mutedRef = useRef<string[]>(muted);
   const updatedAtRef = useRef<string>(updatedAt);
@@ -580,6 +588,7 @@ function NewsroomApp() {
   savedStoriesRef.current = savedStories;
   signalsRef.current = signals;
   readsRef.current = reads;
+  readingMetaRef.current = readingMeta;
   keywordsRef.current = keywords;
   mutedRef.current = muted;
   updatedAtRef.current = updatedAt;
@@ -745,6 +754,7 @@ function NewsroomApp() {
   };
 
   const recordReadIntent = (story: Story, intent: ReadIntent) => {
+    const now = Date.now();
     const existing = readsRef.current[story.id];
     const finalIntent: ReadIntent =
       existing?.intent === 'original' || intent === 'original' ? 'original' : 'read';
@@ -756,12 +766,29 @@ function NewsroomApp() {
         headline: story.headline,
         summaryEn: story.summaryEn,
         intent: finalIntent,
-        at: Date.now(),
+        at: now,
+        category: story.category,
       },
     };
     setReads(nextReads);
     saveReads(nextReads);
     readsRef.current = nextReads;
+
+    const todayKey = toLocalDayKey(now);
+    const prevMeta = readingMetaRef.current;
+    const isNewStory = !existing;
+    const hasToday = prevMeta.activeDays.includes(todayKey);
+    const baselineCount = Math.max(prevMeta.lifetimeCount, Object.keys(readsRef.current).length);
+    if (isNewStory || !hasToday || baselineCount > prevMeta.lifetimeCount) {
+      const nextMeta: ReadingMeta = {
+        activeDays: hasToday ? prevMeta.activeDays : [...prevMeta.activeDays, todayKey],
+        lifetimeCount: isNewStory ? Math.max(baselineCount, prevMeta.lifetimeCount + 1) : baselineCount,
+      };
+      setReadingMeta(nextMeta);
+      readingMetaRef.current = nextMeta;
+      saveReadingMeta(nextMeta);
+    }
+
     rerankTailAfterStory(story.id, votesRef.current, savedStoriesRef.current, signalsRef.current, nextReads);
   };
 
@@ -1378,6 +1405,11 @@ function NewsroomApp() {
     return map;
   }, [signals, savedById, storiesById]);
 
+  const readingStats = useMemo(
+    () => computeReadingStats(reads, activityById, readingMeta, lang),
+    [reads, activityById, readingMeta, lang],
+  );
+
   const filteredStories = useMemo(() => {
     if (tab === 'Saved') {
       return orderedIds
@@ -1921,31 +1953,38 @@ function NewsroomApp() {
           ) : (
             <>
               {tab === 'Saved' && (
-                <div
-                  role="tablist"
-                  aria-label={copy.tabs.Saved}
-                  className="flex items-center gap-6 overflow-x-auto border-b border-neutral-200 dark:border-neutral-800 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-                >
-                  {(['saved', 'liked', 'disliked', 'keywords', 'muted'] as const).map((key) => {
-                    const active = activityFilter === key;
-                    return (
-                      <button
-                        key={key}
-                        type="button"
-                        role="tab"
-                        aria-selected={active}
-                        onClick={() => setActivityFilter(key)}
-                        className={
-                          active
-                            ? 'shrink-0 whitespace-nowrap border-b-2 border-neutral-950 py-3 text-sm font-semibold text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:border-neutral-50 dark:text-neutral-50 dark:focus-visible:outline-blue-400'
-                            : 'shrink-0 whitespace-nowrap border-b-2 border-transparent py-3 text-sm text-neutral-500 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400'
-                        }
-                      >
-                        {copy.activityTabs[key]}
-                      </button>
-                    );
-                  })}
-                </div>
+                <>
+                  <ReadingStatsCard
+                    stats={readingStats}
+                    lang={lang}
+                    categoryLabels={copy.categories}
+                  />
+                  <div
+                    role="tablist"
+                    aria-label={copy.tabs.Saved}
+                    className="flex items-center gap-6 overflow-x-auto border-b border-neutral-200 dark:border-neutral-800 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                  >
+                    {(['saved', 'liked', 'disliked', 'keywords', 'muted'] as const).map((key) => {
+                      const active = activityFilter === key;
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          onClick={() => setActivityFilter(key)}
+                          className={
+                            active
+                              ? 'shrink-0 whitespace-nowrap border-b-2 border-neutral-950 py-3 text-sm font-semibold text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:border-neutral-50 dark:text-neutral-50 dark:focus-visible:outline-blue-400'
+                              : 'shrink-0 whitespace-nowrap border-b-2 border-transparent py-3 text-sm text-neutral-500 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400'
+                          }
+                        >
+                          {copy.activityTabs[key]}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
               )}
 
               {tab === 'Saved' && activityFilter === 'keywords' ? (
