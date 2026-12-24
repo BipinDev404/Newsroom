@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   CATEGORIES,
   type Category,
@@ -111,7 +112,7 @@ function escapeXml(value: string): string {
     .replace(/'/g, '&apos;');
 }
 
-function getSafeBaseUrl(req: express.Request): string {
+export function getSafeBaseUrl(req: express.Request): string {
   const envUrl = process.env.APP_URL?.trim();
   if (envUrl && /^https?:\/\/[^/]+/i.test(envUrl)) {
     return envUrl.replace(/\/$/, '');
@@ -125,14 +126,17 @@ function getSafeBaseUrl(req: express.Request): string {
   return `${proto}://${host || `localhost:${PORT}`}`;
 }
 
-function injectStoryMeta(
+export function injectStoryMeta(
   html: string,
   story: Story,
   pageUrl: string,
+  baseUrl: string,
 ): string {
   const title = escapeHtmlAttr(`${story.headline} — Newsroom`);
-  const desc = escapeHtmlAttr((story.summaryEn || `${story.source} via Newsroom`).slice(0, 180));
+  const rawSummary = (story.summaryEn || `${story.source} — Read the full story on Newsroom.`).trim();
+  const desc = escapeHtmlAttr(rawSummary.slice(0, 320));
   const safeUrl = escapeHtmlAttr(pageUrl);
+  const safeImageUrl = escapeHtmlAttr(`${baseUrl}/pwa-512x512.png`);
   return html
     .replace(/<title>[\s\S]*?<\/title>/i, () => `<title>${title}</title>`)
     .replace(
@@ -148,12 +152,20 @@ function injectStoryMeta(
       () => `<meta property="og:description" content="${desc}" />`,
     )
     .replace(
+      /<meta\s+property="og:image"\s+content="[^"]*"\s*\/?>/i,
+      () => `<meta property="og:image" content="${safeImageUrl}" />`,
+    )
+    .replace(
       /<meta\s+name="twitter:title"\s+content="[^"]*"\s*\/?>/i,
       () => `<meta name="twitter:title" content="${title}" />`,
     )
     .replace(
       /<meta\s+name="twitter:description"\s+content="[^"]*"\s*\/?>/i,
       () => `<meta name="twitter:description" content="${desc}" />`,
+    )
+    .replace(
+      /<meta\s+name="twitter:image"\s+content="[^"]*"\s*\/?>/i,
+      () => `<meta name="twitter:image" content="${safeImageUrl}" />`,
     )
     .replace(
       /<\/head>/i,
@@ -312,7 +324,13 @@ function toResponse(
   };
 }
 
-async function startServer() {
+export async function findStoryById(storyId: string): Promise<Story | null> {
+  if (!storyId || !VALID_STORY_ID.test(storyId)) return null;
+  const saved = await getSavedEdition();
+  return saved?.stories.find((s) => s.id === storyId) ?? null;
+}
+
+export function createApiApp(): express.Express {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
@@ -373,6 +391,12 @@ async function startServer() {
     }
 
     if (isStale && !inBackoff) {
+      if (process.env.VERCEL) {
+        const refreshed = await startSingleFlightRefresh(saved);
+        res.setHeader('Cache-Control', 'no-store');
+        res.json(toResponse(refreshed ?? saved, false, globalSignals));
+        return;
+      }
       void startSingleFlightRefresh(saved);
       res.setHeader('Cache-Control', 'no-store');
       res.json(toResponse(saved, true, globalSignals));
@@ -632,6 +656,11 @@ async function startServer() {
     });
   });
 
+  return app;
+}
+
+async function startServer() {
+  const app = createApiApp();
   const isProd = process.env.NODE_ENV === 'production';
   const distDir = path.resolve(process.cwd(), 'dist');
 
@@ -658,8 +687,9 @@ async function startServer() {
         }
         const template = fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'utf8');
         const transformed = await vite.transformIndexHtml(req.originalUrl, template);
-        const pageUrl = `${getSafeBaseUrl(req)}/?story=${encodeURIComponent(story.id)}`;
-        res.status(200).set({ 'Content-Type': 'text/html; charset=utf-8' }).end(injectStoryMeta(transformed, story, pageUrl));
+        const baseUrl = getSafeBaseUrl(req);
+        const pageUrl = `${baseUrl}/?story=${encodeURIComponent(story.id)}`;
+        res.status(200).set({ 'Content-Type': 'text/html; charset=utf-8' }).end(injectStoryMeta(transformed, story, pageUrl, baseUrl));
       } catch {
         next();
       }
@@ -681,8 +711,9 @@ async function startServer() {
           const story = saved?.stories.find((s) => s.id === rawStoryId);
           if (story) {
             const template = fs.readFileSync(indexPath, 'utf8');
-            const pageUrl = `${getSafeBaseUrl(req)}/?story=${encodeURIComponent(story.id)}`;
-            res.status(200).set({ 'Content-Type': 'text/html; charset=utf-8' }).end(injectStoryMeta(template, story, pageUrl));
+            const baseUrl = getSafeBaseUrl(req);
+            const pageUrl = `${baseUrl}/?story=${encodeURIComponent(story.id)}`;
+            res.status(200).set({ 'Content-Type': 'text/html; charset=utf-8' }).end(injectStoryMeta(template, story, pageUrl, baseUrl));
             return;
           }
         } catch {
@@ -717,4 +748,11 @@ async function startServer() {
   });
 }
 
-void startServer();
+const isDirectRun =
+  !process.env.VERCEL &&
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectRun) {
+  void startServer();
+}

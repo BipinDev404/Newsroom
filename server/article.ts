@@ -14,10 +14,10 @@ interface CacheEntry {
 
 const CACHE_TTL_MS = 30 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 120;
-const MAX_RESPONSE_BYTES = 1_500_000;
-const FETCH_TIMEOUT_MS = 6500;
-const MAX_REDIRECTS = 3;
-const MAX_PARAGRAPHS = 28;
+const MAX_RESPONSE_BYTES = 2_000_000;
+const FETCH_TIMEOUT_MS = 7500;
+const MAX_REDIRECTS = 4;
+const MAX_PARAGRAPHS = 30;
 
 const articleCache = new Map<string, CacheEntry>();
 
@@ -113,7 +113,102 @@ function isBoilerplateParagraph(text: string): boolean {
   return false;
 }
 
+function splitIntoParagraphs(rawText: string): string[] {
+  const normalized = decodeHtmlEntities(rawText)
+    .replace(/\r\n/g, '\n')
+    .replace(/\n{2,}/g, '\n\n')
+    .trim();
+  if (!normalized) return [];
+
+  let chunks = normalized
+    .split(/\n{2,}|\n/)
+    .map((line) => line.replace(/\s+/g, ' ').trim())
+    .filter((line) => !isBoilerplateParagraph(line));
+
+  // If the publisher packed the whole article into one huge string, chunk cleanly on sentence boundaries.
+  if (chunks.length === 1 && chunks[0].length > 520) {
+    const sentences = chunks[0].match(/[^.!?।]+[.!?।]+/g) ?? [chunks[0]];
+    const grouped: string[] = [];
+    let current = '';
+    for (const s of sentences) {
+      const next = current ? `${current} ${s.trim()}` : s.trim();
+      if (next.length > 420 && current) {
+        grouped.push(current);
+        current = s.trim();
+      } else {
+        current = next;
+      }
+    }
+    if (current) grouped.push(current);
+    chunks = grouped;
+  }
+
+  return chunks.slice(0, MAX_PARAGRAPHS).map((p) => p.slice(0, 1000));
+}
+
+function findArticleBodyInJsonLd(node: unknown): string | null {
+  if (!node || typeof node !== 'object') return null;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const found = findArticleBodyInJsonLd(item);
+      if (found) return found;
+    }
+    return null;
+  }
+  const obj = node as Record<string, unknown>;
+  if (typeof obj.articleBody === 'string' && obj.articleBody.trim().length > 180) {
+    return obj.articleBody.trim();
+  }
+  if (Array.isArray(obj['@graph'])) {
+    const found = findArticleBodyInJsonLd(obj['@graph']);
+    if (found) return found;
+  }
+  if (obj.mainEntity && typeof obj.mainEntity === 'object') {
+    const found = findArticleBodyInJsonLd(obj.mainEntity);
+    if (found) return found;
+  }
+  return null;
+}
+
+function extractJsonLdArticleParagraphs(html: string): string[] {
+  const scripts = html.match(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi) ?? [];
+  for (const tag of scripts) {
+    const innerMatch = tag.match(/<script\b[^>]*>([\s\S]*?)<\/script>/i);
+    if (!innerMatch?.[1]) continue;
+    try {
+      const parsed = JSON.parse(innerMatch[1].trim()) as unknown;
+      const body = findArticleBodyInJsonLd(parsed);
+      if (body) {
+        const paras = splitIntoParagraphs(body);
+        if (paras.length >= 2) return paras;
+      }
+    } catch {
+      // Ignore malformed JSON-LD blocks on publisher pages.
+    }
+  }
+  return [];
+}
+
+function extractMetaDescription(html: string): string {
+  const patterns = [
+    /<meta\b[^>]*property=["']og:description["'][^>]*content=["']([^"']+)["'][^>]*>/i,
+    /<meta\b[^>]*content=["']([^"']+)["'][^>]*property=["']og:description["'][^>]*>/i,
+    /<meta\b[^>]*name=["']description["'][^>]*content=["']([^"']+)["'][^>]*>/i,
+    /<meta\b[^>]*content=["']([^"']+)["'][^>]*name=["']description["'][^>]*>/i,
+  ];
+  for (const pat of patterns) {
+    const match = html.match(pat);
+    if (match?.[1]) {
+      const decoded = decodeHtmlEntities(match[1]).replace(/\s+/g, ' ').trim();
+      if (decoded.length >= 60) return decoded.slice(0, 600);
+    }
+  }
+  return '';
+}
+
 function extractReadableParagraphs(html: string): string[] {
+  const ldParagraphs = extractJsonLdArticleParagraphs(html);
+
   // Strip non-content sections before extracting paragraph tags.
   let cleaned = html
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
@@ -136,7 +231,7 @@ function extractReadableParagraphs(html: string): string[] {
 
   const rawParagraphs = cleaned.match(/<p\b[^>]*>[\s\S]*?<\/p>/gi) ?? [];
   const seen = new Set<string>();
-  const paragraphs: string[] = [];
+  const htmlParagraphs: string[] = [];
 
   for (const raw of rawParagraphs) {
     const textOnly = decodeHtmlEntities(raw.replace(/<[^>]+>/g, ' '))
@@ -146,11 +241,23 @@ function extractReadableParagraphs(html: string): string[] {
     const dedupeKey = textOnly.slice(0, 80).toLowerCase();
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
-    paragraphs.push(textOnly.slice(0, 1000));
-    if (paragraphs.length >= MAX_PARAGRAPHS) break;
+    htmlParagraphs.push(textOnly.slice(0, 1000));
+    if (htmlParagraphs.length >= MAX_PARAGRAPHS) break;
   }
 
-  return paragraphs;
+  const ldChars = ldParagraphs.join(' ').length;
+  const htmlChars = htmlParagraphs.join(' ').length;
+  if (ldParagraphs.length >= 2 && ldChars >= htmlChars * 0.85) {
+    return ldParagraphs;
+  }
+  if (htmlParagraphs.length >= 2) {
+    return htmlParagraphs;
+  }
+  if (ldParagraphs.length > 0) {
+    return ldParagraphs;
+  }
+  const metaDesc = extractMetaDescription(html);
+  return metaDesc ? [metaDesc] : [];
 }
 
 function estimateReadMinutes(paragraphs: string[]): number {
@@ -213,8 +320,9 @@ export async function fetchArticleDetails(storyId: string, url: string, fallback
         redirect: 'manual',
         signal: controller.signal,
         headers: {
-          'User-Agent': 'Mozilla/5.0 (compatible; NewsroomReader/1.0)',
-          Accept: 'text/html,application/xhtml+xml;q=0.9',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9,hi;q=0.8',
         },
       });
 
@@ -242,14 +350,15 @@ export async function fetchArticleDetails(storyId: string, url: string, fallback
     if (!html) return fallback;
 
     const paragraphs = extractReadableParagraphs(html);
-    if (paragraphs.length < 2) {
+    if (paragraphs.length === 0) {
       return fallback;
     }
 
+    const extracted = paragraphs.length >= 2 || paragraphs[0].length >= 160;
     const data: ArticleDetails = {
       paragraphs,
       readTimeMinutes: estimateReadMinutes(paragraphs),
-      extracted: true,
+      extracted,
     };
 
     if (articleCache.size >= MAX_CACHE_ENTRIES) {

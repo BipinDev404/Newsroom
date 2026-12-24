@@ -393,9 +393,16 @@ export function ArticleDetail({
         ) : hasFullBody ? (
           activeParagraphs.map((para, idx) => <p key={idx}>{para}</p>)
         ) : (
-          <p className="text-sm text-neutral-500 dark:text-neutral-400">
-            {copy.fullUnavailable}
-          </p>
+          <>
+            {activeParagraphs
+              .filter((para) => para.trim().toLowerCase() !== summary.trim().toLowerCase())
+              .map((para, idx) => (
+                <p key={idx}>{para}</p>
+              ))}
+            <p className="text-sm text-neutral-500 dark:text-neutral-400">
+              {copy.fullUnavailable}
+            </p>
+          </>
         )}
       </div>
 
