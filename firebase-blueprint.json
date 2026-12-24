@@ -14,6 +14,28 @@
       },
       "required": ["updatedAt", "isAiGenerated", "feedCount", "fetchedCount", "totalCount", "categoryCounts"]
     },
+    "Story": {
+      "title": "Story",
+      "description": "Single normalized news item stored inside a CategoryShard.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "headline": { "type": "string", "maxLength": 400 },
+        "headlineHi": { "type": "string", "maxLength": 600 },
+        "summaryEn": { "type": "string", "maxLength": 800 },
+        "summaryHi": { "type": "string", "maxLength": 1200 },
+        "source": { "type": "string", "maxLength": 120 },
+        "url": { "type": "string", "maxLength": 1000, "pattern": "^https?://.+" },
+        "publishedAt": { "type": "string", "maxLength": 64 },
+        "category": {
+          "type": "string",
+          "enum": ["World", "India", "Tech", "Business", "Science", "Sports", "Entertainment", "Health"]
+        },
+        "imageUrl": { "type": "string", "maxLength": 1000, "pattern": "^$|^https?://.+" },
+        "isAiSummarized": { "type": "boolean" }
+      },
+      "required": ["id", "headline", "headlineHi", "summaryEn", "summaryHi", "source", "url", "publishedAt", "category"]
+    },
     "CategoryShard": {
       "title": "CategoryShard",
       "description": "Up to 120 deduplicated stories for a single news category.",

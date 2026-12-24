@@ -71,6 +71,7 @@ export function sanitizeStoryForRules(story: Story, index: number): Story | null
   const source = clampString(story.source, 120);
   if (!url || !headline || !source) return null;
 
+  const imageUrl = story.imageUrl ? sanitizeUrl(story.imageUrl) : '';
   const category: Category = VALID_CATEGORIES.has(story.category) ? story.category : 'World';
   return {
     id: sanitizeId(story.id, index),
@@ -82,6 +83,7 @@ export function sanitizeStoryForRules(story: Story, index: number): Story | null
     url,
     publishedAt: clampString(story.publishedAt || new Date().toISOString(), 64),
     category,
+    ...(imageUrl ? { imageUrl } : {}),
     isAiSummarized: Boolean(story.isAiSummarized),
   };
 }
@@ -108,6 +110,7 @@ function encodeStory(story: Story): FirestoreValue {
         url: { stringValue: story.url },
         publishedAt: { stringValue: story.publishedAt },
         category: { stringValue: story.category },
+        ...(story.imageUrl ? { imageUrl: { stringValue: story.imageUrl } } : {}),
         isAiSummarized: { booleanValue: Boolean(story.isAiSummarized) },
       },
     },
@@ -117,6 +120,7 @@ function encodeStory(story: Story): FirestoreValue {
 function decodeStory(val: FirestoreValue, index: number): Story | null {
   const fields = val.mapValue?.fields;
   if (!fields) return null;
+  const imageUrl = fields.imageUrl?.stringValue?.trim();
   return sanitizeStoryForRules(
     {
       id: fields.id?.stringValue ?? `story-${index}`,
@@ -128,6 +132,7 @@ function decodeStory(val: FirestoreValue, index: number): Story | null {
       url: fields.url?.stringValue ?? '',
       publishedAt: fields.publishedAt?.stringValue ?? '',
       category: (fields.category?.stringValue ?? 'World') as Category,
+      ...(imageUrl ? { imageUrl } : {}),
       isAiSummarized: Boolean(fields.isAiSummarized?.booleanValue),
     },
     index,

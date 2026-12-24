@@ -10,6 +10,7 @@ import {
   ThumbsUp,
 } from 'lucide-react';
 import type { Category, Language, Story } from '../types';
+import { NewsImage } from './NewsImage';
 import { ShareModal } from './ShareModal';
 
 interface ArticleDetailProps {
@@ -28,6 +29,7 @@ interface ArticleDetailProps {
   onTranslateCard: (story: Story) => void;
   onPlayCard: (story: Story) => void;
   onOpenOriginal: (story: Story) => void;
+  onImageFound?: (storyId: string, imageUrl: string) => void;
   categoryLabels: Record<Category, string>;
 }
 
@@ -118,6 +120,7 @@ export function ArticleDetail({
   onTranslateCard,
   onPlayCard,
   onOpenOriginal,
+  onImageFound,
   categoryLabels,
 }: ArticleDetailProps) {
   const copy = COPY[uiLang];
@@ -128,6 +131,7 @@ export function ArticleDetail({
   const [readTimeMinutes, setReadTimeMinutes] = useState<number>(1);
   const [extracted, setExtracted] = useState<boolean>(false);
   const [loadingBody, setLoadingBody] = useState<boolean>(true);
+  const [fetchedImageUrl, setFetchedImageUrl] = useState<string | undefined>(undefined);
   const [shareOpen, setShareOpen] = useState<boolean>(false);
 
   const headline = isHindiView && story.headlineHi.trim() ? story.headlineHi : story.headline;
@@ -151,6 +155,7 @@ export function ArticleDetail({
     setReadTimeMinutes(1);
     setExtracted(false);
     setLoadingBody(true);
+    setFetchedImageUrl(undefined);
     setShareOpen(false);
   }, [story.id]);
 
@@ -176,6 +181,7 @@ export function ArticleDetail({
           paragraphs?: string[];
           readTimeMinutes?: number;
           extracted?: boolean;
+          imageUrl?: string;
         };
       })
       .then((data) => {
@@ -190,6 +196,13 @@ export function ArticleDetail({
         }
         if (typeof data.extracted === 'boolean') {
           setExtracted(data.extracted);
+        }
+        if (typeof data.imageUrl === 'string' && data.imageUrl.trim()) {
+          const cleanImg = data.imageUrl.trim();
+          setFetchedImageUrl(cleanImg);
+          if (!story.imageUrl) {
+            onImageFound?.(story.id, cleanImg);
+          }
         }
       })
       .catch(() => {
@@ -240,6 +253,13 @@ export function ArticleDetail({
           </a>
         )}
       </div>
+
+      <NewsImage
+        src={story.imageUrl || fetchedImageUrl}
+        alt={headline}
+        variant="detail"
+        priority
+      />
 
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-neutral-500 dark:text-neutral-400 tabular-nums">
         <span className="font-medium text-neutral-800 dark:text-neutral-200">

@@ -5,6 +5,7 @@ export interface ArticleDetails {
   paragraphs: string[];
   readTimeMinutes: number;
   extracted: boolean;
+  imageUrl?: string;
 }
 
 interface CacheEntry {
@@ -206,6 +207,91 @@ function extractMetaDescription(html: string): string {
   return '';
 }
 
+function sanitizeResolvedImageUrl(raw: string, baseUrl: URL): string | undefined {
+  const decoded = decodeHtmlEntities(raw).trim();
+  if (!decoded || decoded.startsWith('data:')) return undefined;
+  try {
+    const resolved = new URL(decoded, baseUrl);
+    if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') return undefined;
+    const href = resolved.toString();
+    if (href.length > 1000) return undefined;
+    const lower = href.toLowerCase();
+    if (
+      lower.includes('news.google.com') ||
+      lower.includes('googleusercontent.com/news') ||
+      /(?:^|\/)(?:favicon|sprite|pixel|spacer|1x1|blank|logo-small)\b/i.test(lower) ||
+      /\.(?:svg|ico)(?:$|\?)/i.test(lower)
+    ) {
+      return undefined;
+    }
+    return href;
+  } catch {
+    return undefined;
+  }
+}
+
+function findImageInJsonLd(node: unknown): string | null {
+  if (!node || typeof node !== 'object') return null;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const found = findImageInJsonLd(item);
+      if (found) return found;
+    }
+    return null;
+  }
+  const obj = node as Record<string, unknown>;
+  const img = obj.image;
+  if (typeof img === 'string' && img.trim()) return img.trim();
+  if (Array.isArray(img)) {
+    for (const entry of img) {
+      if (typeof entry === 'string' && entry.trim()) return entry.trim();
+      if (entry && typeof entry === 'object' && typeof (entry as Record<string, unknown>).url === 'string') {
+        return String((entry as Record<string, unknown>).url).trim();
+      }
+    }
+  } else if (img && typeof img === 'object' && typeof (img as Record<string, unknown>).url === 'string') {
+    return String((img as Record<string, unknown>).url).trim();
+  }
+  if (Array.isArray(obj['@graph'])) {
+    return findImageInJsonLd(obj['@graph']);
+  }
+  return null;
+}
+
+function extractLeadImage(html: string, baseUrl: URL): string | undefined {
+  const metaPatterns = [
+    /<meta\b[^>]*property=["']og:image(?::secure_url)?["'][^>]*content=["']([^"']+)["'][^>]*>/i,
+    /<meta\b[^>]*content=["']([^"']+)["'][^>]*property=["']og:image(?::secure_url)?["'][^>]*>/i,
+    /<meta\b[^>]*name=["']twitter:image(?::src)?["'][^>]*content=["']([^"']+)["'][^>]*>/i,
+    /<meta\b[^>]*content=["']([^"']+)["'][^>]*name=["']twitter:image(?::src)?["'][^>]*>/i,
+  ];
+  for (const pat of metaPatterns) {
+    const match = html.match(pat);
+    if (match?.[1]) {
+      const valid = sanitizeResolvedImageUrl(match[1], baseUrl);
+      if (valid) return valid;
+    }
+  }
+
+  const scripts = html.match(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi) ?? [];
+  for (const tag of scripts) {
+    const innerMatch = tag.match(/<script\b[^>]*>([\s\S]*?)<\/script>/i);
+    if (!innerMatch?.[1]) continue;
+    try {
+      const parsed = JSON.parse(innerMatch[1].trim()) as unknown;
+      const found = findImageInJsonLd(parsed);
+      if (found) {
+        const valid = sanitizeResolvedImageUrl(found, baseUrl);
+        if (valid) return valid;
+      }
+    } catch {
+      // Ignore malformed JSON-LD blocks.
+    }
+  }
+
+  return undefined;
+}
+
 function extractReadableParagraphs(html: string): string[] {
   const ldParagraphs = extractJsonLdArticleParagraphs(html);
 
@@ -350,8 +436,9 @@ export async function fetchArticleDetails(storyId: string, url: string, fallback
     if (!html) return fallback;
 
     const paragraphs = extractReadableParagraphs(html);
+    const imageUrl = extractLeadImage(html, currentUrl);
     if (paragraphs.length === 0) {
-      return fallback;
+      return { ...fallback, ...(imageUrl ? { imageUrl } : {}) };
     }
 
     const extracted = paragraphs.length >= 2 || paragraphs[0].length >= 160;
@@ -359,6 +446,7 @@ export async function fetchArticleDetails(storyId: string, url: string, fallback
       paragraphs,
       readTimeMinutes: estimateReadMinutes(paragraphs),
       extracted,
+      ...(imageUrl ? { imageUrl } : {}),
     };
 
     if (articleCache.size >= MAX_CACHE_ENTRIES) {

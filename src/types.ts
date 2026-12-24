@@ -27,6 +27,7 @@ export interface Story {
   url: string;
   publishedAt: string;
   category: Category;
+  imageUrl?: string;
   isAiSummarized?: boolean;
 }
 

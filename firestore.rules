@@ -59,6 +59,7 @@ service cloud.firestore {
           'url',
           'publishedAt',
           'category',
+          'imageUrl',
           'isAiSummarized'
         ])
         && isValidId(item.id)
@@ -71,6 +72,7 @@ service cloud.firestore {
         && item.url.matches('^https?://.+')
         && item.publishedAt is string && item.publishedAt.size() <= 64
         && isValidCategory(item.category)
+        && (!('imageUrl' in item) || (item.imageUrl is string && item.imageUrl.size() <= 1000 && (item.imageUrl == '' || item.imageUrl.matches('^https?://.+'))))
         && (!('isAiSummarized' in item) || item.isAiSummarized is bool);
     }
 

@@ -13,6 +13,7 @@ export interface StorySnapshot {
   url: string;
   publishedAt: string;
   category: Story['category'];
+  imageUrl?: string;
   savedAt: number;
 }
 
@@ -45,6 +46,7 @@ export interface SignalRecord {
   publishedAt?: string;
   headlineHi?: string;
   summaryHi?: string;
+  imageUrl?: string;
   updatedAt?: number;
 }
 

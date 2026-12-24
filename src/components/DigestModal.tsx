@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { Headphones, X } from 'lucide-react';
 import type { Category, Language, Story } from '../types';
+import { NewsImage } from './NewsImage';
 
 interface DigestModalProps {
   open: boolean;
@@ -143,6 +144,7 @@ export function DigestModal({
                           </span>
                         )}
                       </span>
+                      <NewsImage src={story.imageUrl} alt={headline} variant="thumb" />
                     </button>
                   </li>
                 );

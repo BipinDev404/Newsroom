@@ -23,6 +23,7 @@ import {
   saveEditionToFirestore,
 } from './server/firestore.ts';
 import {
+  canonicalizeUrl,
   enrichBatchWithGemini,
   mergeAndDeduplicateStories,
   pruneExpiredStories,
@@ -95,6 +96,66 @@ function schedulePersistArticles() {
   if (typeof persistArticlesTimer.unref === 'function') persistArticlesTimer.unref();
 }
 
+const MAX_IMAGE_CACHE = 2000;
+const imageCacheByUrl = new Map<string, string>(
+  Object.entries(loadJsonCache<Record<string, string>>('images.json', {})).slice(-MAX_IMAGE_CACHE),
+);
+let inFlightImageBackfill: Promise<void> | null = null;
+let lastImageBackfillAttemptMs = 0;
+let persistImagesTimer: ReturnType<typeof setTimeout> | null = null;
+
+function schedulePersistImages() {
+  if (persistImagesTimer) return;
+  persistImagesTimer = setTimeout(() => {
+    persistImagesTimer = null;
+    saveJsonCache('images.json', Object.fromEntries(imageCacheByUrl.entries()));
+  }, 1500);
+  if (typeof persistImagesTimer.unref === 'function') persistImagesTimer.unref();
+}
+
+function storeStoryImage(url: string, imageUrl: string | undefined) {
+  if (!url || !imageUrl || !/^https?:\/\/.+/i.test(imageUrl)) return;
+  const key = canonicalizeUrl(url);
+  if (imageCacheByUrl.size >= MAX_IMAGE_CACHE && !imageCacheByUrl.has(key)) {
+    const oldestKey = imageCacheByUrl.keys().next().value;
+    if (oldestKey) imageCacheByUrl.delete(oldestKey);
+  }
+  imageCacheByUrl.set(key, imageUrl);
+  schedulePersistImages();
+}
+
+function startImageBackfillIfNeeded(stories: Story[]) {
+  const now = Date.now();
+  if (inFlightImageBackfill || now - lastImageBackfillAttemptMs < 15 * 60 * 1000) return;
+  const missingCount = stories.reduce((count, s) => count + (s.imageUrl ? 0 : 1), 0);
+  if (missingCount < Math.max(8, Math.floor(stories.length * 0.25))) return;
+
+  lastImageBackfillAttemptMs = now;
+  inFlightImageBackfill = fetchAllFeeds()
+    .then(({ items }) => {
+      let added = 0;
+      for (const item of items) {
+        if (item.imageUrl) {
+          const key = canonicalizeUrl(item.url);
+          if (!imageCacheByUrl.has(key)) added += 1;
+          storeStoryImage(item.url, item.imageUrl);
+        }
+      }
+      if (added > 0 && memoryEdition) {
+        memoryEdition = {
+          ...memoryEdition,
+          stories: applyCachedTranslations(memoryEdition.stories),
+        };
+      }
+    })
+    .catch(() => {
+      // Ignore transient RSS errors during background image backfill.
+    })
+    .finally(() => {
+      inFlightImageBackfill = null;
+    });
+}
+
 function escapeHtmlAttr(value: string): string {
   return value
     .replace(/&/g, '&amp;')
@@ -136,7 +197,11 @@ export function injectStoryMeta(
   const rawSummary = (story.summaryEn || `${story.source} — Read the full story on Newsroom.`).trim();
   const desc = escapeHtmlAttr(rawSummary.slice(0, 320));
   const safeUrl = escapeHtmlAttr(pageUrl);
-  const safeImageUrl = escapeHtmlAttr(`${baseUrl}/pwa-512x512.png`);
+  const preferredImage =
+    story.imageUrl && /^https?:\/\/.+/i.test(story.imageUrl)
+      ? story.imageUrl
+      : `${baseUrl}/pwa-512x512.png`;
+  const safeImageUrl = escapeHtmlAttr(preferredImage);
   return html
     .replace(/<title>[\s\S]*?<\/title>/i, () => `<title>${title}</title>`)
     .replace(
@@ -174,15 +239,25 @@ export function injectStoryMeta(
 }
 
 function applyCachedTranslations(stories: Story[]): Story[] {
-  if (translationCache.size === 0) return stories;
+  if (translationCache.size === 0 && imageCacheByUrl.size === 0) return stories;
   return stories.map((story) => {
-    if (story.headlineHi && (!story.summaryEn || story.summaryHi)) return story;
-    const cached = translationCache.get(story.id);
-    if (!cached) return story;
+    const cached =
+      story.headlineHi && (!story.summaryEn || story.summaryHi)
+        ? undefined
+        : translationCache.get(story.id);
+    const cachedImage = story.imageUrl
+      ? undefined
+      : imageCacheByUrl.get(canonicalizeUrl(story.url));
+    if (!cached && !cachedImage) return story;
     return {
       ...story,
-      headlineHi: story.headlineHi || cached.headlineHi,
-      summaryHi: story.summaryHi || cached.summaryHi,
+      ...(cached
+        ? {
+            headlineHi: story.headlineHi || cached.headlineHi,
+            summaryHi: story.summaryHi || cached.summaryHi,
+          }
+        : {}),
+      ...(cachedImage ? { imageUrl: cachedImage } : {}),
     };
   });
 }
@@ -246,6 +321,12 @@ async function runRefresh(existing: Edition | null): Promise<Edition | null> {
       console.warn('[server] All RSS feeds failed or returned empty.');
       lastFailedRefreshMs = Date.now();
       return existing;
+    }
+
+    for (const item of items) {
+      if (item.imageUrl) {
+        storeStoryImage(item.url, item.imageUrl);
+      }
     }
 
     const merged = mergeAndDeduplicateStories(existing?.stories ?? [], items, globalSignals);
@@ -313,6 +394,9 @@ function toResponse(
   globalSignals: CategorySignals,
 ): NewsApiResponse {
   const activeStories = pruneExpiredStories(applyCachedTranslations(edition.stories));
+  if (!process.env.VERCEL) {
+    startImageBackfillIfNeeded(activeStories);
+  }
   return {
     stories: activeStories,
     updatedAt: edition.updatedAt,
@@ -624,6 +708,9 @@ export function createApiApp(): express.Express {
     }
 
     const details = await fetchArticleDetails(story.id, story.url, story.summaryEn);
+    if (details.imageUrl) {
+      storeStoryImage(story.url, details.imageUrl);
+    }
     let paragraphs = details.paragraphs;
     let translated = false;
 
@@ -653,6 +740,7 @@ export function createApiApp(): express.Express {
       readTimeMinutes: details.readTimeMinutes,
       extracted: details.extracted,
       translated,
+      ...(details.imageUrl ? { imageUrl: details.imageUrl } : {}),
     });
   });
 

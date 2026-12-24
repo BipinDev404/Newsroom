@@ -87,7 +87,7 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
-function canonicalizeUrl(rawUrl: string): string {
+export function canonicalizeUrl(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl);
     for (const key of [...parsed.searchParams.keys()]) {
@@ -206,7 +206,9 @@ export function mergeAndDeduplicateStories(
     const canonUrl = canonicalizeUrl(item.url);
     const prior = existingByUrl.get(canonUrl);
     if (prior) {
-      combined.push(prior);
+      combined.push(
+        !prior.imageUrl && item.imageUrl ? { ...prior, imageUrl: item.imageUrl } : prior,
+      );
     } else {
       combined.push({
         id: stableStoryId(item.url),
@@ -218,6 +220,7 @@ export function mergeAndDeduplicateStories(
         url: item.url,
         publishedAt: item.publishedAt,
         category: item.categoryHint,
+        ...(item.imageUrl ? { imageUrl: item.imageUrl } : {}),
         isAiSummarized: false,
       });
     }

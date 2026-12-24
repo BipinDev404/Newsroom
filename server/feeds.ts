@@ -17,6 +17,7 @@ export interface RawFeedItem {
   publishedAt: string;
   publishedMs: number;
   categoryHint: Category;
+  imageUrl?: string;
 }
 
 const MAX_ITEMS_PER_FEED = 20;
@@ -158,6 +159,118 @@ export function sanitizeHttpUrl(raw: string): string | null {
   }
 }
 
+export function sanitizeImageUrl(raw: string): string | null {
+  const trimmed = decodeHtmlEntities(raw).trim();
+  if (!trimmed || trimmed.startsWith('data:')) return null;
+  const safe = sanitizeHttpUrl(trimmed);
+  if (!safe) return null;
+  const lower = safe.toLowerCase();
+  if (
+    lower.includes('news.google.com') ||
+    lower.includes('googleusercontent.com/news') ||
+    /(?:^|\/)(?:favicon|sprite|pixel|spacer|1x1|blank|logo-small|badge)\b/i.test(lower) ||
+    /\.(?:svg|ico)(?:$|\?)/i.test(lower)
+  ) {
+    return null;
+  }
+  return safe;
+}
+
+function isLikelyImageNode(obj: Record<string, unknown>): boolean {
+  const type = String(obj['@_type'] ?? '').toLowerCase();
+  const medium = String(obj['@_medium'] ?? '').toLowerCase();
+  const url = String(obj['@_url'] ?? '').toLowerCase();
+  if (type.startsWith('video/') || type.startsWith('audio/') || medium === 'video' || medium === 'audio') {
+    return false;
+  }
+  if (type.startsWith('image/') || medium === 'image') {
+    return true;
+  }
+  return /\.(?:jpe?g|png|webp|avif|gif)(?:$|\?)/i.test(url);
+}
+
+function isTinyDimension(obj: Record<string, unknown>): boolean {
+  const w = Number.parseInt(String(obj['@_width'] ?? ''), 10);
+  const h = Number.parseInt(String(obj['@_height'] ?? ''), 10);
+  if (Number.isFinite(w) && w > 0 && w < 120) return true;
+  if (Number.isFinite(h) && h > 0 && h < 80) return true;
+  return false;
+}
+
+function pickBestMediaUrl(node: unknown): string | null {
+  const entries = asArray(node);
+  let bestUrl: string | null = null;
+  let bestWidth = -1;
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const obj = entry as Record<string, unknown>;
+    if (isTinyDimension(obj)) continue;
+    const rawUrl = String(obj['@_url'] ?? obj['@_href'] ?? '');
+    if (!rawUrl) continue;
+    if (!isLikelyImageNode(obj) && !String(obj['@_width'] ?? '')) continue;
+    const valid = sanitizeImageUrl(rawUrl);
+    if (!valid) continue;
+    const width = Number.parseInt(String(obj['@_width'] ?? '0'), 10) || 0;
+    if (width > bestWidth) {
+      bestWidth = width;
+      bestUrl = valid;
+    }
+  }
+  return bestUrl;
+}
+
+function extractImageFromHtml(rawHtml: string): string | null {
+  if (!rawHtml) return null;
+  const imgTags = rawHtml.match(/<img\b[^>]*>/gi) ?? [];
+  for (const tag of imgTags) {
+    const widthMatch = tag.match(/\bwidth=["']?(\d+)/i);
+    const heightMatch = tag.match(/\bheight=["']?(\d+)/i);
+    if (widthMatch && Number.parseInt(widthMatch[1], 10) < 120) continue;
+    if (heightMatch && Number.parseInt(heightMatch[1], 10) < 80) continue;
+    const srcMatch =
+      tag.match(/\bsrc=["']([^"']+)["']/i) ??
+      tag.match(/\bdata-src=["']([^"']+)["']/i);
+    if (!srcMatch?.[1]) continue;
+    const valid = sanitizeImageUrl(srcMatch[1]);
+    if (valid) return valid;
+  }
+  return null;
+}
+
+function extractItemImageUrl(item: Record<string, unknown>, rawHtmlFallback: string): string | undefined {
+  const fromContent = pickBestMediaUrl(item['media:content']);
+  if (fromContent) return fromContent;
+
+  const fromThumb = pickBestMediaUrl(item['media:thumbnail']);
+  if (fromThumb) return fromThumb;
+
+  const mediaGroup = item['media:group'] as Record<string, unknown> | undefined;
+  if (mediaGroup && typeof mediaGroup === 'object') {
+    const fromGroupContent = pickBestMediaUrl(mediaGroup['media:content']);
+    if (fromGroupContent) return fromGroupContent;
+    const fromGroupThumb = pickBestMediaUrl(mediaGroup['media:thumbnail']);
+    if (fromGroupThumb) return fromGroupThumb;
+  }
+
+  const fromEnclosure = pickBestMediaUrl(item.enclosure);
+  if (fromEnclosure) return fromEnclosure;
+
+  const fromImage = item.image;
+  if (typeof fromImage === 'string') {
+    const valid = sanitizeImageUrl(fromImage);
+    if (valid) return valid;
+  } else if (fromImage && typeof fromImage === 'object') {
+    const obj = fromImage as Record<string, unknown>;
+    const valid = sanitizeImageUrl(extractText(obj.url) || String(obj['@_href'] ?? ''));
+    if (valid) return valid;
+  }
+
+  const fromHtml = extractImageFromHtml(rawHtmlFallback);
+  if (fromHtml) return fromHtml;
+
+  return undefined;
+}
+
 function parseTimestamp(raw: string): { iso: string; ms: number } {
   if (!raw) return { iso: new Date().toISOString(), ms: Date.now() };
   const parsed = Date.parse(raw);
@@ -234,6 +347,10 @@ function parseRssItems(
       extractText(item.published) ||
       extractText(item.updated);
     const { iso, ms } = parseTimestamp(pubRaw);
+    const imageUrl = extractItemImageUrl(
+      item,
+      `${extractText(item['content:encoded'])}\n${extractText(item.description)}`,
+    );
 
     results.push({
       title,
@@ -243,6 +360,7 @@ function parseRssItems(
       publishedAt: iso,
       publishedMs: ms,
       categoryHint: feed.categoryHint,
+      ...(imageUrl ? { imageUrl } : {}),
     });
   }
   return results;
@@ -280,6 +398,7 @@ function parseFeedXml(xml: string, feed: FeedSource): Omit<RawFeedItem, 'id'>[] 
 
       const pubRaw = extractText(entry.published) || extractText(entry.updated);
       const { iso, ms } = parseTimestamp(pubRaw);
+      const imageUrl = extractItemImageUrl(entry, rawDesc);
 
       results.push({
         title,
@@ -289,6 +408,7 @@ function parseFeedXml(xml: string, feed: FeedSource): Omit<RawFeedItem, 'id'>[] 
         publishedAt: iso,
         publishedMs: ms,
         categoryHint: feed.categoryHint,
+        ...(imageUrl ? { imageUrl } : {}),
       });
     }
   }

@@ -11,6 +11,7 @@ import { AudioBar, type ListenCategory } from './components/AudioBar';
 import { ArticleDetail } from './components/ArticleDetail';
 import { DigestModal } from './components/DigestModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { NewsImage } from './components/NewsImage';
 import { OfflineBanner, PWAInstallButton } from './components/PWAControls';
 import { ReadingStatsCard } from './components/ReadingStatsCard';
 import { clusterStories } from './lib/cluster';
@@ -287,6 +288,7 @@ function StoryBlock({
   isSaved,
   isRead,
   isFocused,
+  isPriorityImage,
   isTranslating,
   isAudioActive,
   onOpenStory,
@@ -305,6 +307,7 @@ function StoryBlock({
   isSaved: boolean;
   isRead: boolean;
   isFocused: boolean;
+  isPriorityImage: boolean;
   isTranslating: boolean;
   isAudioActive: boolean;
   onOpenStory: (story: Story) => void;
@@ -333,6 +336,14 @@ function StoryBlock({
           : 'py-7 sm:py-9'
       }
     >
+      <NewsImage
+        src={story.imageUrl}
+        alt={headline}
+        variant="hero"
+        priority={isPriorityImage}
+        onClick={() => onOpenStory(story)}
+      />
+
       <h2
         className={
           isRead
@@ -828,6 +839,21 @@ function NewsroomApp() {
     recordReadIntent(story, 'original');
   };
 
+  const handleImageFound = (storyId: string, imageUrl: string) => {
+    if (!imageUrl || !/^https?:\/\//i.test(imageUrl)) return;
+    setStories((prev) =>
+      prev.map((s) => (s.id === storyId && !s.imageUrl ? { ...s, imageUrl } : s)),
+    );
+    setSavedStories((prev) => {
+      if (!prev.some((s) => s.id === storyId && !s.imageUrl)) return prev;
+      const updated = prev.map((s) =>
+        s.id === storyId && !s.imageUrl ? { ...s, imageUrl } : s,
+      );
+      saveSavedStories(updated);
+      return updated;
+    });
+  };
+
   const handleListenDigest = (topStories: Story[]) => {
     if (topStories.length === 0) return;
     setDigestQueue(topStories);
@@ -990,6 +1016,7 @@ function NewsroomApp() {
         publishedAt: story.publishedAt,
         headlineHi: story.headlineHi,
         summaryHi: story.summaryHi,
+        ...(story.imageUrl ? { imageUrl: story.imageUrl } : {}),
         updatedAt: Date.now(),
       };
       sendSignalToFirestore(story.category, 'like');
@@ -1027,6 +1054,7 @@ function NewsroomApp() {
         publishedAt: story.publishedAt,
         headlineHi: story.headlineHi,
         summaryHi: story.summaryHi,
+        ...(story.imageUrl ? { imageUrl: story.imageUrl } : {}),
         updatedAt: Date.now(),
       };
       sendSignalToFirestore(story.category, 'dislike');
@@ -1054,6 +1082,7 @@ function NewsroomApp() {
             url: story.url,
             publishedAt: story.publishedAt,
             category: story.category,
+            ...(story.imageUrl ? { imageUrl: story.imageUrl } : {}),
             savedAt: Date.now(),
           },
           ...savedStoriesRef.current,
@@ -1238,6 +1267,7 @@ function NewsroomApp() {
         url: snap.url,
         publishedAt: snap.publishedAt,
         category: snap.category,
+        ...(snap.imageUrl ? { imageUrl: snap.imageUrl } : {}),
       });
     }
     return map;
@@ -1304,6 +1334,7 @@ function NewsroomApp() {
           url: snap.url,
           publishedAt: snap.publishedAt,
           category: snap.category,
+          ...(snap.imageUrl ? { imageUrl: snap.imageUrl } : {}),
         }));
       } else {
         const targetVote = activityFilter === 'liked' ? 'like' : 'dislike';
@@ -1326,6 +1357,7 @@ function NewsroomApp() {
                 url: sig.url ?? '',
                 publishedAt: sig.publishedAt ?? '',
                 category: sig.category,
+                ...(sig.imageUrl ? { imageUrl: sig.imageUrl } : {}),
               },
               at: sig.updatedAt ?? 0,
             });
@@ -1394,6 +1426,7 @@ function NewsroomApp() {
         url: sig.url ?? '',
         publishedAt: sig.publishedAt ?? '',
         category: sig.category,
+        ...(sig.imageUrl ? { imageUrl: sig.imageUrl } : {}),
       });
     }
     for (const [id, st] of savedById) {
@@ -1929,6 +1962,7 @@ function NewsroomApp() {
                   onTranslateCard={handleTranslateCard}
                   onPlayCard={handlePlayCard}
                   onOpenOriginal={handleOpenOriginal}
+                  onImageFound={handleImageFound}
                 />
               );
             })()
@@ -2117,6 +2151,7 @@ function NewsroomApp() {
                           isSaved={savedIds.has(cluster.primary.id)}
                           isRead={Boolean(reads[cluster.primary.id])}
                           isFocused={focusedIndex === idx}
+                          isPriorityImage={idx < 2}
                           isTranslating={translatingIds.has(cluster.primary.id)}
                           isAudioActive={activeAudioStoryId === cluster.primary.id}
                           onOpenStory={handleOpenStory}
