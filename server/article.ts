@@ -1,5 +1,6 @@
 import dns from 'node:dns/promises';
 import net from 'node:net';
+import { normalizePublisherImageUrl } from './feeds.ts';
 
 export interface ArticleDetails {
   paragraphs: string[];
@@ -48,7 +49,7 @@ function isPrivateOrBlockedIp(ip: string): boolean {
   return true;
 }
 
-async function assertSafePublicUrl(rawUrl: string): Promise<URL | null> {
+export async function assertSafePublicUrl(rawUrl: string): Promise<URL | null> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -213,18 +214,8 @@ function sanitizeResolvedImageUrl(raw: string, baseUrl: URL): string | undefined
   try {
     const resolved = new URL(decoded, baseUrl);
     if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') return undefined;
-    const href = resolved.toString();
-    if (href.length > 1000) return undefined;
-    const lower = href.toLowerCase();
-    if (
-      lower.includes('news.google.com') ||
-      lower.includes('googleusercontent.com/news') ||
-      /(?:^|\/)(?:favicon|sprite|pixel|spacer|1x1|blank|logo-small)\b/i.test(lower) ||
-      /\.(?:svg|ico)(?:$|\?)/i.test(lower)
-    ) {
-      return undefined;
-    }
-    return href;
+    const normalized = normalizePublisherImageUrl(resolved.toString());
+    return normalized ?? undefined;
   } catch {
     return undefined;
   }
@@ -264,6 +255,8 @@ function extractLeadImage(html: string, baseUrl: URL): string | undefined {
     /<meta\b[^>]*content=["']([^"']+)["'][^>]*property=["']og:image(?::secure_url)?["'][^>]*>/i,
     /<meta\b[^>]*name=["']twitter:image(?::src)?["'][^>]*content=["']([^"']+)["'][^>]*>/i,
     /<meta\b[^>]*content=["']([^"']+)["'][^>]*name=["']twitter:image(?::src)?["'][^>]*>/i,
+    /<link\b[^>]*rel=["']image_src["'][^>]*href=["']([^"']+)["'][^>]*>/i,
+    /<link\b[^>]*href=["']([^"']+)["'][^>]*rel=["']image_src["'][^>]*>/i,
   ];
   for (const pat of metaPatterns) {
     const match = html.match(pat);
@@ -457,6 +450,94 @@ export async function fetchArticleDetails(storyId: string, url: string, fallback
     return data;
   } catch {
     return fallback;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+const LEAD_IMAGE_MAX_BYTES = 750_000;
+const LEAD_IMAGE_TIMEOUT_MS = 4500;
+
+export async function fetchArticleLeadImage(storyId: string, url: string): Promise<string | undefined> {
+  const cached = articleCache.get(storyId);
+  if (cached && Date.now() < cached.expiresAt && cached.data.imageUrl) {
+    return cached.data.imageUrl;
+  }
+
+  let currentUrl = await assertSafePublicUrl(url);
+  if (!currentUrl) return undefined;
+
+  // Skip Google News opaque redirect URLs that don't expose publisher og:image directly.
+  if (currentUrl.hostname.toLowerCase() === 'news.google.com') {
+    return undefined;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), LEAD_IMAGE_TIMEOUT_MS);
+
+  try {
+    let response: Response | null = null;
+    for (let hops = 0; hops <= MAX_REDIRECTS; hops += 1) {
+      const res = await fetch(currentUrl.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9,hi;q=0.8',
+        },
+      });
+
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get('location');
+        if (!location) break;
+        const resolved = new URL(location, currentUrl).toString();
+        const safeNext = await assertSafePublicUrl(resolved);
+        if (!safeNext) break;
+        currentUrl = safeNext;
+        continue;
+      }
+
+      response = res;
+      break;
+    }
+
+    if (!response || !response.ok) return undefined;
+    const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
+    if (!contentType.includes('text/html') && !contentType.includes('application/xhtml')) {
+      return undefined;
+    }
+
+    const reader = response.body?.getReader();
+    if (!reader) return undefined;
+
+    const decoder = new TextDecoder('utf-8', { fatal: false });
+    let htmlSoFar = '';
+    let totalBytes = 0;
+    try {
+      while (totalBytes < LEAD_IMAGE_MAX_BYTES) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        totalBytes += value.byteLength;
+        htmlSoFar += decoder.decode(value, { stream: true });
+        if (totalBytes >= 8_192) {
+          const found = extractLeadImage(htmlSoFar, currentUrl);
+          if (found) return found;
+        }
+        if (/<\/head>/i.test(htmlSoFar) && totalBytes >= 32_768) {
+          const found = extractLeadImage(htmlSoFar, currentUrl);
+          if (found) return found;
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+
+    return extractLeadImage(htmlSoFar, currentUrl);
+  } catch {
+    return undefined;
   } finally {
     clearTimeout(timeout);
   }

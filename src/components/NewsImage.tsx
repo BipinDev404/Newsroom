@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
 interface NewsImageProps {
   src?: string;
@@ -8,6 +8,48 @@ interface NewsImageProps {
   onClick?: () => void;
 }
 
+function buildImageCandidates(rawSrc: string | undefined): string[] {
+  if (!rawSrc || !/^https?:\/\//i.test(rawSrc)) return [];
+  const candidates: string[] = [];
+  const pushUnique = (u: string) => {
+    if (u && !candidates.includes(u)) candidates.push(u);
+  };
+
+  let host = '';
+  try {
+    host = new URL(rawSrc).hostname.toLowerCase();
+  } catch {
+    return [];
+  }
+
+  const proxyUrl = `/api/image-proxy?url=${encodeURIComponent(rawSrc)}`;
+  const prefersProxy =
+    host === 'ndtvimg.com' ||
+    host.endsWith('.ndtvimg.com');
+
+  if (prefersProxy) {
+    pushUnique(proxyUrl);
+    pushUnique(rawSrc);
+    return candidates;
+  }
+
+  pushUnique(rawSrc);
+
+  // If a Phys.org high-res photo isn't published for an older article, fall back to its RSS thumbnail.
+  if (/^https?:\/\/scx2\.b-cdn\.net\/gfx\/news\/hires\//i.test(rawSrc)) {
+    const tmb = rawSrc.replace(/^https?:\/\/scx2\.b-cdn\.net\/gfx\/news\/hires\//i, 'https://scx1.b-cdn.net/csz/news/tmb/');
+    pushUnique(tmb);
+  }
+
+  // If BBC 800px isn't available for an item, fall back to 624px.
+  if (/^https?:\/\/ichef\.bbci\.co\.uk\/(?:ace\/standard|news)\/800\//i.test(rawSrc)) {
+    pushUnique(rawSrc.replace('/800/', '/624/'));
+  }
+
+  pushUnique(proxyUrl);
+  return candidates;
+}
+
 export function NewsImage({
   src,
   alt,
@@ -15,34 +57,46 @@ export function NewsImage({
   priority = false,
   onClick,
 }: NewsImageProps) {
-  const [failed, setFailed] = useState(false);
+  const candidates = useMemo(() => buildImageCandidates(src), [src]);
+  const [attemptIdx, setAttemptIdx] = useState(0);
+  const [loaded, setLoaded] = useState(false);
 
   useEffect(() => {
-    setFailed(false);
+    setAttemptIdx(0);
+    setLoaded(false);
   }, [src]);
 
-  if (!src || failed) return null;
+  const activeSrc = candidates[attemptIdx];
+  if (!activeSrc) return null;
 
-  const isValidProtocol = /^https?:\/\//i.test(src);
-  if (!isValidProtocol) return null;
+  const advanceOrHide = () => {
+    setLoaded(false);
+    setAttemptIdx((prev) => prev + 1);
+  };
 
   if (variant === 'thumb') {
     return (
       <span className="block h-14 w-20 shrink-0 overflow-hidden bg-neutral-100 dark:bg-neutral-900">
         <img
-          src={src}
+          src={activeSrc}
           alt={alt}
           loading="lazy"
           decoding="async"
           referrerPolicy="no-referrer"
-          onError={() => setFailed(true)}
+          onError={advanceOrHide}
           onLoad={(e) => {
             const img = e.currentTarget;
-            if (img.naturalWidth < 80 || img.naturalHeight < 50) {
-              setFailed(true);
+            if (img.naturalWidth < 70 || img.naturalHeight < 45) {
+              advanceOrHide();
+              return;
             }
+            setLoaded(true);
           }}
-          className="h-full w-full object-cover"
+          className={
+            loaded
+              ? 'h-full w-full object-cover opacity-100 transition-opacity duration-150'
+              : 'h-full w-full object-cover opacity-0'
+          }
         />
       </span>
     );
@@ -55,19 +109,29 @@ export function NewsImage({
 
   const imgEl = (
     <img
-      src={src}
+      src={activeSrc}
       alt={alt}
       loading={priority ? 'eager' : 'lazy'}
       decoding="async"
       referrerPolicy="no-referrer"
-      onError={() => setFailed(true)}
+      onError={advanceOrHide}
       onLoad={(e) => {
         const img = e.currentTarget;
         if (img.naturalWidth < 120 || img.naturalHeight < 80) {
-          setFailed(true);
+          // Allow small Phys.org thumbnail only when it is the explicit fallback URL.
+          const isPhysThumb = activeSrc.includes('scx1.b-cdn.net/csz/news/tmb/');
+          if (!isPhysThumb || img.naturalWidth < 70) {
+            advanceOrHide();
+            return;
+          }
         }
+        setLoaded(true);
       }}
-      className="h-full w-full object-cover"
+      className={
+        loaded
+          ? 'h-full w-full object-cover opacity-100 transition-opacity duration-150'
+          : 'h-full w-full object-cover opacity-0'
+      }
     />
   );
 

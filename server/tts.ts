@@ -32,7 +32,7 @@ const inFlightTts = new Map<string, Promise<TtsResult>>();
 const modelCooldownUntil = new Map<string, number>();
 
 export type TtsResult =
-  | { ok: true; audioBase64: string; voice: TtsVoice }
+  | { ok: true; audioBase64: string; mimeType: 'audio/wav' | 'audio/mpeg'; voice: TtsVoice }
   | { ok: false; rateLimited: boolean };
 
 function parseRetryDelayMs(message: string): number {
@@ -88,6 +88,84 @@ function buildSpokenScript(headline: string, summary: string, lang: Language): s
     : `${cleanHeadline}${separator}${cleanSummary}`;
 }
 
+function splitForTtsChunks(text: string, maxLen = 170): string[] {
+  const cleaned = text.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return [];
+  if (cleaned.length <= maxLen) return [cleaned];
+
+  const sentences = cleaned.match(/[^.!?।]+[.!?।]*/g) ?? [cleaned];
+  const chunks: string[] = [];
+  let current = '';
+
+  for (const raw of sentences) {
+    const part = raw.trim();
+    if (!part) continue;
+    const candidate = current ? `${current} ${part}` : part;
+    if (candidate.length <= maxLen) {
+      current = candidate;
+      continue;
+    }
+    if (current) {
+      chunks.push(current);
+      current = '';
+    }
+    if (part.length <= maxLen) {
+      current = part;
+    } else {
+      const words = part.split(' ');
+      for (const word of words) {
+        const next = current ? `${current} ${word}` : word;
+        if (next.length > maxLen && current) {
+          chunks.push(current);
+          current = word.slice(0, maxLen);
+        } else {
+          current = next;
+        }
+      }
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks.slice(0, 6);
+}
+
+async function synthesizeGoogleTtsMp3(script: string, lang: Language): Promise<string | null> {
+  const chunks = splitForTtsChunks(script, 170);
+  if (chunks.length === 0) return null;
+  const tl = lang === 'hi' ? 'hi' : 'en-IN';
+  const buffers: Buffer[] = [];
+
+  for (const chunk of chunks) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 7000);
+    try {
+      const params = new URLSearchParams({
+        ie: 'UTF-8',
+        client: 'tw-ob',
+        tl,
+        q: chunk,
+      });
+      const res = await fetch(`https://translate.googleapis.com/translate_tts?${params.toString()}`, {
+        method: 'GET',
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+          Accept: 'audio/mpeg, audio/*;q=0.9, */*;q=0.8',
+        },
+      });
+      if (!res.ok) return null;
+      const arr = await res.arrayBuffer();
+      if (arr.byteLength === 0) return null;
+      buffers.push(Buffer.from(arr));
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  return Buffer.concat(buffers).toString('base64');
+}
+
 export async function synthesizeStoryAudio(input: {
   storyId: string;
   headline: string;
@@ -97,9 +175,10 @@ export async function synthesizeStoryAudio(input: {
 }): Promise<TtsResult> {
   const voice = input.voice ?? DEFAULT_VOICE_BY_LANG[input.lang];
   const cacheKey = `${input.storyId}:${input.lang}:${voice}`;
+  const fallbackCacheKey = `${input.storyId}:${input.lang}:gt-mp3`;
 
   const cached = audioCache.get(cacheKey);
-  if (cached) return { ok: true, audioBase64: cached, voice };
+  if (cached) return { ok: true, audioBase64: cached, mimeType: 'audio/wav', voice };
 
   const diskCached = readTtsCache(cacheKey);
   if (diskCached) {
@@ -108,7 +187,7 @@ export async function synthesizeStoryAudio(input: {
       if (oldest) audioCache.delete(oldest);
     }
     audioCache.set(cacheKey, diskCached);
-    return { ok: true, audioBase64: diskCached, voice };
+    return { ok: true, audioBase64: diskCached, mimeType: 'audio/wav', voice };
   }
 
   const existing = inFlightTts.get(cacheKey);
@@ -116,78 +195,87 @@ export async function synthesizeStoryAudio(input: {
     return existing;
   }
 
+  const script = buildSpokenScript(input.headline, input.summary, input.lang).slice(0, 900);
+  if (!script) return { ok: false, rateLimited: false };
+
+  const tryGoogleFallback = async (): Promise<TtsResult | null> => {
+    const cachedFb = audioCache.get(fallbackCacheKey) ?? readTtsCache(fallbackCacheKey);
+    if (cachedFb) {
+      return { ok: true, audioBase64: cachedFb, mimeType: 'audio/mpeg', voice };
+    }
+    const mp3Base64 = await synthesizeGoogleTtsMp3(script, input.lang);
+    if (!mp3Base64) return null;
+    cacheAudio(fallbackCacheKey, mp3Base64);
+    return { ok: true, audioBase64: mp3Base64, mimeType: 'audio/mpeg', voice };
+  };
+
   const now = Date.now();
   const availableModels = TTS_MODELS.filter(
     (model) => now >= (modelCooldownUntil.get(model) ?? 0),
   );
-  if (availableModels.length === 0) {
-    return { ok: false, rateLimited: true };
-  }
 
   const task = (async (): Promise<TtsResult> => {
-    if (!process.env.GEMINI_API_KEY?.trim()) {
-      console.warn('[tts] GEMINI_API_KEY is not configured.');
-      return { ok: false, rateLimited: false };
-    }
+    let sawRateLimit = availableModels.length === 0;
 
-    const script = buildSpokenScript(input.headline, input.summary, input.lang).slice(0, 900);
-    if (!script) return { ok: false, rateLimited: false };
+    if (process.env.GEMINI_API_KEY?.trim() && availableModels.length > 0) {
+      const stylePrompt =
+        input.lang === 'hi'
+          ? 'Warm, natural, relaxed human speaker reading everyday Hindi clearly and smoothly. Conversational pace, soft natural pauses between sentences, gentle intonation. Simple and pleasant to listen to, never stiff or robotic.'
+          : 'Warm, natural, relaxed human speaker reading simple English news clearly and smoothly. Friendly conversational pace, soft natural pauses between sentences, gentle intonation. Easy and pleasant to listen to, never stiff or robotic.';
 
-    const stylePrompt =
-      input.lang === 'hi'
-        ? 'Warm, natural, relaxed human speaker reading everyday Hindi clearly and smoothly. Conversational pace, soft natural pauses between sentences, gentle intonation. Simple and pleasant to listen to, never stiff or robotic.'
-        : 'Warm, natural, relaxed human speaker reading simple English news clearly and smoothly. Friendly conversational pace, soft natural pauses between sentences, gentle intonation. Easy and pleasant to listen to, never stiff or robotic.';
-
-    let sawRateLimit = false;
-
-    for (const model of availableModels) {
-      try {
-        const interaction = await audioAi.interactions.create(
-          {
-            model,
-            input: [
-              {
-                type: 'text',
-                text: script,
-                annotations: [
+      for (const model of availableModels) {
+        try {
+          const interaction = await audioAi.interactions.create(
+            {
+              model,
+              input: [
+                {
+                  type: 'text',
+                  text: script,
+                  annotations: [
+                    {
+                      type: 'speech_metadata',
+                      style: stylePrompt,
+                    },
+                  ],
+                },
+              ],
+              response_format: { type: 'audio' },
+              generation_config: {
+                speech_config: [
                   {
-                    type: 'speech_metadata',
-                    style: stylePrompt,
+                    language: input.lang === 'hi' ? 'hi-IN' : 'en-US',
+                    voice,
                   },
                 ],
               },
-            ],
-            response_format: { type: 'audio' },
-            generation_config: {
-              speech_config: [
-                {
-                  language: input.lang === 'hi' ? 'hi-IN' : 'en-US',
-                  voice,
-                },
-              ],
+              store: false,
             },
-            store: false,
-          },
-          { maxRetries: 0, timeout: 15000 },
-        );
+            { maxRetries: 0, timeout: 15000 },
+          );
 
-        const base64Data = interaction.output_audio?.data;
-        if (base64Data) {
-          cacheAudio(cacheKey, base64Data);
-          return { ok: true, audioBase64: base64Data, voice };
+          const base64Data = interaction.output_audio?.data;
+          if (base64Data) {
+            cacheAudio(cacheKey, base64Data);
+            return { ok: true, audioBase64: base64Data, mimeType: 'audio/wav', voice };
+          }
+        } catch (error) {
+          const status = (error as { status?: number })?.status;
+          const msg = error instanceof Error ? error.message : String(error);
+          const isRateLimited = status === 429 || /429|rate limit|too_many_requests/i.test(msg);
+          if (isRateLimited) {
+            sawRateLimit = true;
+            modelCooldownUntil.set(model, Date.now() + parseRetryDelayMs(msg));
+            continue;
+          }
+          console.warn(`[tts] ${model} failed:`, msg);
         }
-      } catch (error) {
-        const status = (error as { status?: number })?.status;
-        const msg = error instanceof Error ? error.message : String(error);
-        const isRateLimited = status === 429 || /429|rate limit|too_many_requests/i.test(msg);
-        if (isRateLimited) {
-          sawRateLimit = true;
-          modelCooldownUntil.set(model, Date.now() + parseRetryDelayMs(msg));
-          continue;
-        }
-        console.warn(`[tts] ${model} failed:`, msg);
       }
     }
+
+    // Reliable MP3 audio fallback whenever Gemini TTS is unavailable or rate-limited.
+    const fallbackResult = await tryGoogleFallback();
+    if (fallbackResult) return fallbackResult;
 
     return { ok: false, rateLimited: sawRateLimit };
   })().finally(() => {

@@ -525,20 +525,59 @@ async function translateSingleChunk(
 }
 
 const DEVANAGARI_RE = /\p{Script=Devanagari}/u;
+let googleTranslateCooldownUntilMs = 0;
 
-function hasDevanagari(text: string): boolean {
+export function hasDevanagari(text: string): boolean {
   return DEVANAGARI_RE.test(text);
 }
 
+function splitTextForTranslation(text: string, maxChunkLen = 420): string[] {
+  const cleaned = text.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return [];
+  if (cleaned.length <= maxChunkLen) return [cleaned];
+
+  const sentences = cleaned.match(/[^.!?।]+[.!?।]*/g) ?? [cleaned];
+  const chunks: string[] = [];
+  let current = '';
+
+  for (const rawSentence of sentences) {
+    const sentence = rawSentence.trim();
+    if (!sentence) continue;
+    const candidate = current ? `${current} ${sentence}` : sentence;
+    if (candidate.length <= maxChunkLen) {
+      current = candidate;
+      continue;
+    }
+    if (current) {
+      chunks.push(current);
+      current = '';
+    }
+    if (sentence.length <= maxChunkLen) {
+      current = sentence;
+    } else {
+      const words = sentence.split(' ');
+      for (const word of words) {
+        const next = current ? `${current} ${word}` : word;
+        if (next.length > maxChunkLen && current) {
+          chunks.push(current);
+          current = word.slice(0, maxChunkLen);
+        } else {
+          current = next;
+        }
+      }
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
+
 async function googleTranslateToHindi(text: string): Promise<string> {
+  if (Date.now() < googleTranslateCooldownUntilMs) return '';
   const input = text.trim().slice(0, 1200);
   if (!input) return '';
-  if (hasDevanagari(input) && !/[a-zA-Z]{4,}/.test(input)) {
-    return input;
-  }
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 6000);
+  const timeout = setTimeout(() => controller.abort(), 4500);
   try {
     const params = new URLSearchParams({
       client: 'gtx',
@@ -550,9 +589,21 @@ async function googleTranslateToHindi(text: string): Promise<string> {
     const res = await fetch(`https://translate.googleapis.com/translate_a/single?${params.toString()}`, {
       method: 'GET',
       signal: controller.signal,
-      headers: { Accept: 'application/json' },
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+      },
     });
+    if (res.status === 429 || res.status === 403) {
+      googleTranslateCooldownUntilMs = Date.now() + 10 * 60 * 1000;
+      return '';
+    }
     if (!res.ok) return '';
+    const contentType = res.headers.get('content-type') ?? '';
+    if (!contentType.includes('json')) {
+      googleTranslateCooldownUntilMs = Date.now() + 10 * 60 * 1000;
+      return '';
+    }
     const data = (await res.json()) as unknown;
     if (!Array.isArray(data) || !Array.isArray(data[0])) return '';
     const parts: string[] = [];
@@ -561,12 +612,70 @@ async function googleTranslateToHindi(text: string): Promise<string> {
         parts.push(seg[0]);
       }
     }
-    return parts.join('').replace(/\s+/g, ' ').trim();
+    const joined = parts.join('').replace(/\s+/g, ' ').trim();
+    return hasDevanagari(joined) ? joined : '';
   } catch {
     return '';
   } finally {
     clearTimeout(timeout);
   }
+}
+
+async function myMemoryTranslateChunk(chunk: string): Promise<string> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 6500);
+  try {
+    const params = new URLSearchParams({
+      q: chunk,
+      langpair: 'en|hi',
+    });
+    const res = await fetch(`https://api.mymemory.translated.net/get?${params.toString()}`, {
+      method: 'GET',
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) return '';
+    const data = (await res.json()) as {
+      responseStatus?: number;
+      responseData?: { translatedText?: string };
+    };
+    if (data.responseStatus && data.responseStatus !== 200) return '';
+    const translated = data.responseData?.translatedText?.replace(/\s+/g, ' ').trim() ?? '';
+    if (!translated || /MYMEMORY WARNING/i.test(translated)) return '';
+    return hasDevanagari(translated) ? translated : '';
+  } catch {
+    return '';
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function myMemoryTranslateToHindi(text: string): Promise<string> {
+  const chunks = splitTextForTranslation(text, 420);
+  if (chunks.length === 0) return '';
+  const out: string[] = [];
+  for (const chunk of chunks) {
+    const translated = await myMemoryTranslateChunk(chunk);
+    if (!translated) return '';
+    out.push(translated);
+  }
+  return out.join(' ').replace(/\s+/g, ' ').trim();
+}
+
+async function translateTextToHindi(text: string): Promise<string> {
+  const input = text.trim();
+  if (!input) return '';
+  if (hasDevanagari(input) && !/[a-zA-Z]{5,}/.test(input)) {
+    return input;
+  }
+
+  const fromGoogle = await googleTranslateToHindi(input);
+  if (fromGoogle) return fromGoogle;
+
+  const fromMyMemory = await myMemoryTranslateToHindi(input);
+  if (fromMyMemory) return fromMyMemory;
+
+  return '';
 }
 
 async function mapWithConcurrency<T, R>(
@@ -613,7 +722,7 @@ export async function translateStoriesToHindi(
     }
   }
 
-  // Step 2: Guarantee coverage using Google Translate for any missing/non-Devanagari stories.
+  // Step 2: Guarantee coverage via Google Translate (when unblocked) -> MyMemory fallback.
   const needsFallback = stories.filter((story) => {
     const got = output[story.id];
     if (!got || !got.headlineHi || !hasDevanagari(got.headlineHi)) return true;
@@ -622,19 +731,19 @@ export async function translateStoriesToHindi(
   });
 
   if (needsFallback.length > 0) {
-    await mapWithConcurrency(needsFallback, 4, async (story) => {
+    await mapWithConcurrency(needsFallback, 5, async (story) => {
       const existing = output[story.id];
       const headlineHi =
         existing?.headlineHi && hasDevanagari(existing.headlineHi)
           ? existing.headlineHi
-          : (await googleTranslateToHindi(story.headline)) || existing?.headlineHi || '';
+          : (await translateTextToHindi(story.headline)) || existing?.headlineHi || '';
 
       let summaryHi = existing?.summaryHi ?? '';
       if (story.summaryEn.trim() && (!summaryHi || !hasDevanagari(summaryHi))) {
-        summaryHi = (await googleTranslateToHindi(story.summaryEn.slice(0, 320))) || summaryHi;
+        summaryHi = (await translateTextToHindi(story.summaryEn.slice(0, 600))) || summaryHi;
       }
 
-      if (headlineHi) {
+      if (headlineHi && hasDevanagari(headlineHi)) {
         output[story.id] = { headlineHi, summaryHi };
       }
     });
@@ -696,14 +805,15 @@ export async function translateParagraphsToHindi(paragraphs: string[]): Promise<
     }
   }
 
-  // Fill any missing or untranslated paragraphs via Google Translate so the entire article reads in Hindi.
+  // Fill any missing or untranslated paragraphs via Google Translate -> MyMemory fallback.
   const finalParagraphs = await mapWithConcurrency(trimmed, 4, async (orig, idx) => {
     const fromGemini = result[idx];
     if (fromGemini) return fromGemini;
-    const fromGoogle = await googleTranslateToHindi(orig);
-    return fromGoogle || orig;
+    const translated = await translateTextToHindi(orig);
+    return translated || orig;
   });
 
-  return finalParagraphs.some((p) => hasDevanagari(p)) ? finalParagraphs : null;
+  const hindiCount = finalParagraphs.filter((p) => hasDevanagari(p)).length;
+  return hindiCount >= Math.max(1, Math.ceil(finalParagraphs.length * 0.5)) ? finalParagraphs : null;
 }
 

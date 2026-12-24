@@ -11,6 +11,7 @@ interface BreakingTickerProps {
 }
 
 const MAX_TICKER_ITEMS = 8;
+const DEVANAGARI_RE = /\p{Script=Devanagari}/u;
 
 const BREAKING_REGEX =
   /\b(breaking|live\s+updates?|live:|developing|just\s+in|urgent|alert|flash|earthquake|tsunami|cyclone|explosion|attack|airstrike|ceasefire|hostage|lockdown|evacuat\w*|emergency|crash|derail\w*|verdict|supreme\s+court|election|budget|rbi|fed\s+rate|rate\s+cut|rate\s+hike|recall|outbreak|shutdown|war|missile|strike|arrested|resigns?|killed|dead|surge|plunge)\b|ब्रेकिंग|ताजा|लाइव|आपातकाल|भूकंप|हमला|फैसला|विस्फोट|तूफान|युद्ध/i;
@@ -112,7 +113,7 @@ export function BreakingTicker({
     >
       {items.map((story) => {
         const headline =
-          lang === 'hi' && story.headlineHi.trim() ? story.headlineHi : story.headline;
+          lang === 'hi' && DEVANAGARI_RE.test(story.headlineHi) ? story.headlineHi : story.headline;
         const age = formatCompactAge(story.publishedAt, lang, nowMs);
         return (
           <span key={`${isDuplicate ? 'dup' : 'main'}-${story.id}`} className="flex items-center shrink-0">

@@ -159,28 +159,80 @@ export function sanitizeHttpUrl(raw: string): string | null {
   }
 }
 
-export function sanitizeImageUrl(raw: string): string | null {
+export function extractYouTubeVideoId(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (host.includes('youtu.be')) {
+      const id = parsed.pathname.split('/').filter(Boolean)[0];
+      return id && /^[a-zA-Z0-9_-]{11}$/.test(id) ? id : null;
+    }
+    if (host.includes('youtube.com')) {
+      const vParam = parsed.searchParams.get('v');
+      if (vParam && /^[a-zA-Z0-9_-]{11}$/.test(vParam)) return vParam;
+      const match = parsed.pathname.match(/\/(?:v|embed|shorts)\/([a-zA-Z0-9_-]{11})/);
+      if (match?.[1]) return match[1];
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export function normalizePublisherImageUrl(raw: string): string | null {
   const trimmed = decodeHtmlEntities(raw).trim();
   if (!trimmed || trimmed.startsWith('data:')) return null;
   const safe = sanitizeHttpUrl(trimmed);
   if (!safe) return null;
+
   const lower = safe.toLowerCase();
+
+  // Convert legacy YouTube Flash/embed URLs into real JPEG thumbnails.
+  if (lower.includes('youtube.com/v/') || lower.includes('youtube.com/embed/')) {
+    const ytId = extractYouTubeVideoId(safe);
+    return ytId ? `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg` : null;
+  }
+
+  // Upgrade Phys.org 90px RSS thumbnails to full high-res images.
+  if (/^https?:\/\/scx1\.b-cdn\.net\/csz\/news\/tmb\//i.test(safe)) {
+    return safe.replace(/^https?:\/\/scx1\.b-cdn\.net\/csz\/news\/tmb\//i, 'https://scx2.b-cdn.net/gfx/news/hires/');
+  }
+
+  // Upgrade small BBC 240/320/480 thumbnails to crisp 800px images.
+  if (/^https?:\/\/ichef\.bbci\.co\.uk\/(?:ace\/standard|news)\/(?:240|320|400|480)\//i.test(safe)) {
+    return safe.replace(/\/(?:240|320|400|480)\//, '/800/');
+  }
+
   if (
     lower.includes('news.google.com') ||
     lower.includes('googleusercontent.com/news') ||
     /(?:^|\/)(?:favicon|sprite|pixel|spacer|1x1|blank|logo-small|badge)\b/i.test(lower) ||
-    /\.(?:svg|ico)(?:$|\?)/i.test(lower)
+    /\.(?:svg|ico|swf)(?:$|\?)/i.test(lower)
   ) {
     return null;
   }
+
   return safe;
+}
+
+export function sanitizeImageUrl(raw: string): string | null {
+  return normalizePublisherImageUrl(raw);
 }
 
 function isLikelyImageNode(obj: Record<string, unknown>): boolean {
   const type = String(obj['@_type'] ?? '').toLowerCase();
   const medium = String(obj['@_medium'] ?? '').toLowerCase();
-  const url = String(obj['@_url'] ?? '').toLowerCase();
-  if (type.startsWith('video/') || type.startsWith('audio/') || medium === 'video' || medium === 'audio') {
+  const url = String(obj['@_url'] ?? obj['@_href'] ?? '').toLowerCase();
+  if (
+    type.startsWith('video/') ||
+    type.startsWith('audio/') ||
+    type.includes('shockwave-flash') ||
+    type.includes('html') ||
+    medium === 'video' ||
+    medium === 'audio' ||
+    url.includes('youtube.com/v/') ||
+    url.includes('youtube.com/embed/')
+  ) {
     return false;
   }
   if (type.startsWith('image/') || medium === 'image') {
@@ -190,6 +242,11 @@ function isLikelyImageNode(obj: Record<string, unknown>): boolean {
 }
 
 function isTinyDimension(obj: Record<string, unknown>): boolean {
+  const rawUrl = String(obj['@_url'] ?? obj['@_href'] ?? '').toLowerCase();
+  // Phys.org provides 90x90 thumbnails that map 1:1 to high-resolution photos on scx2.b-cdn.net.
+  if (rawUrl.includes('scx1.b-cdn.net/csz/news/tmb/')) {
+    return false;
+  }
   const w = Number.parseInt(String(obj['@_width'] ?? ''), 10);
   const h = Number.parseInt(String(obj['@_height'] ?? ''), 10);
   if (Number.isFinite(w) && w > 0 && w < 120) return true;
@@ -207,7 +264,7 @@ function pickBestMediaUrl(node: unknown): string | null {
     if (isTinyDimension(obj)) continue;
     const rawUrl = String(obj['@_url'] ?? obj['@_href'] ?? '');
     if (!rawUrl) continue;
-    if (!isLikelyImageNode(obj) && !String(obj['@_width'] ?? '')) continue;
+    if (!isLikelyImageNode(obj)) continue;
     const valid = sanitizeImageUrl(rawUrl);
     if (!valid) continue;
     const width = Number.parseInt(String(obj['@_width'] ?? '0'), 10) || 0;
@@ -237,23 +294,41 @@ function extractImageFromHtml(rawHtml: string): string | null {
   return null;
 }
 
-function extractItemImageUrl(item: Record<string, unknown>, rawHtmlFallback: string): string | undefined {
+function extractItemImageUrl(
+  item: Record<string, unknown>,
+  rawHtmlFallback: string,
+  itemUrl?: string,
+): string | undefined {
+  const mediaGroup = item['media:group'] as Record<string, unknown> | undefined;
+  if (mediaGroup && typeof mediaGroup === 'object') {
+    // Prefer media:thumbnail first in media:group (YouTube puts Flash video in media:content).
+    const fromGroupThumb = pickBestMediaUrl(mediaGroup['media:thumbnail']);
+    if (fromGroupThumb) return fromGroupThumb;
+    const fromGroupContent = pickBestMediaUrl(mediaGroup['media:content']);
+    if (fromGroupContent) return fromGroupContent;
+  }
+
   const fromContent = pickBestMediaUrl(item['media:content']);
   if (fromContent) return fromContent;
 
   const fromThumb = pickBestMediaUrl(item['media:thumbnail']);
   if (fromThumb) return fromThumb;
 
-  const mediaGroup = item['media:group'] as Record<string, unknown> | undefined;
-  if (mediaGroup && typeof mediaGroup === 'object') {
-    const fromGroupContent = pickBestMediaUrl(mediaGroup['media:content']);
-    if (fromGroupContent) return fromGroupContent;
-    const fromGroupThumb = pickBestMediaUrl(mediaGroup['media:thumbnail']);
-    if (fromGroupThumb) return fromGroupThumb;
-  }
-
   const fromEnclosure = pickBestMediaUrl(item.enclosure);
   if (fromEnclosure) return fromEnclosure;
+
+  const atomLinks = asArray(item.link);
+  for (const link of atomLinks) {
+    if (link && typeof link === 'object') {
+      const obj = link as Record<string, unknown>;
+      const type = String(obj['@_type'] ?? '').toLowerCase();
+      const rel = String(obj['@_rel'] ?? '').toLowerCase();
+      if (type.startsWith('image/') || (rel === 'enclosure' && isLikelyImageNode(obj))) {
+        const valid = sanitizeImageUrl(String(obj['@_href'] ?? ''));
+        if (valid) return valid;
+      }
+    }
+  }
 
   const fromImage = item.image;
   if (typeof fromImage === 'string') {
@@ -267,6 +342,12 @@ function extractItemImageUrl(item: Record<string, unknown>, rawHtmlFallback: str
 
   const fromHtml = extractImageFromHtml(rawHtmlFallback);
   if (fromHtml) return fromHtml;
+
+  // Guaranteed YouTube thumbnail fallback from videoId or watch/shorts URL.
+  const ytVideoId = extractText(item['yt:videoId']) || (itemUrl ? extractYouTubeVideoId(itemUrl) ?? '' : '');
+  if (ytVideoId && /^[a-zA-Z0-9_-]{11}$/.test(ytVideoId)) {
+    return `https://i.ytimg.com/vi/${ytVideoId}/hqdefault.jpg`;
+  }
 
   return undefined;
 }
@@ -350,6 +431,7 @@ function parseRssItems(
     const imageUrl = extractItemImageUrl(
       item,
       `${extractText(item['content:encoded'])}\n${extractText(item.description)}`,
+      url,
     );
 
     results.push({
@@ -398,7 +480,7 @@ function parseFeedXml(xml: string, feed: FeedSource): Omit<RawFeedItem, 'id'>[] 
 
       const pubRaw = extractText(entry.published) || extractText(entry.updated);
       const { iso, ms } = parseTimestamp(pubRaw);
-      const imageUrl = extractItemImageUrl(entry, rawDesc);
+      const imageUrl = extractItemImageUrl(entry, rawDesc, url);
 
       results.push({
         title,

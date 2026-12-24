@@ -13,7 +13,7 @@ import {
   type SignalAction,
   type Story,
 } from './src/types.ts';
-import { fetchAllFeeds } from './server/feeds.ts';
+import { fetchAllFeeds, normalizePublisherImageUrl } from './server/feeds.ts';
 import {
   computeCategoryCounts,
   createEmptySignals,
@@ -25,12 +25,13 @@ import {
 import {
   canonicalizeUrl,
   enrichBatchWithGemini,
+  hasDevanagari,
   mergeAndDeduplicateStories,
   pruneExpiredStories,
   translateParagraphsToHindi,
   translateStoriesToHindi,
 } from './server/summarize.ts';
-import { fetchArticleDetails } from './server/article.ts';
+import { assertSafePublicUrl, fetchArticleDetails, fetchArticleLeadImage } from './server/article.ts';
 import { loadJsonCache, saveJsonCache } from './server/cache.ts';
 import { createRateLimiter } from './server/rateLimit.ts';
 import { resolveVoice, synthesizeStoryAudio } from './server/tts.ts';
@@ -97,9 +98,16 @@ function schedulePersistArticles() {
 }
 
 const MAX_IMAGE_CACHE = 2000;
+const MAX_IMAGE_MISS_CACHE = 800;
+const IMAGE_MISS_TTL_MS = 30 * 60 * 1000;
 const imageCacheByUrl = new Map<string, string>(
-  Object.entries(loadJsonCache<Record<string, string>>('images.json', {})).slice(-MAX_IMAGE_CACHE),
+  Object.entries(loadJsonCache<Record<string, string>>('images.json', {}))
+    .map(([k, v]) => [k, normalizePublisherImageUrl(v) ?? ''] as [string, string])
+    .filter((entry): entry is [string, string] => Boolean(entry[1]))
+    .slice(-MAX_IMAGE_CACHE),
 );
+const imageMissCache = new Map<string, number>();
+const knownImageUrls = new Set<string>(imageCacheByUrl.values());
 let inFlightImageBackfill: Promise<void> | null = null;
 let lastImageBackfillAttemptMs = 0;
 let persistImagesTimer: ReturnType<typeof setTimeout> | null = null;
@@ -113,26 +121,130 @@ function schedulePersistImages() {
   if (typeof persistImagesTimer.unref === 'function') persistImagesTimer.unref();
 }
 
-function storeStoryImage(url: string, imageUrl: string | undefined) {
-  if (!url || !imageUrl || !/^https?:\/\/.+/i.test(imageUrl)) return;
+function storeStoryImage(url: string, imageUrl: string | undefined): string | null {
+  if (!url || !imageUrl) return null;
+  const normalized = normalizePublisherImageUrl(imageUrl);
+  if (!normalized) return null;
   const key = canonicalizeUrl(url);
   if (imageCacheByUrl.size >= MAX_IMAGE_CACHE && !imageCacheByUrl.has(key)) {
     const oldestKey = imageCacheByUrl.keys().next().value;
     if (oldestKey) imageCacheByUrl.delete(oldestKey);
   }
-  imageCacheByUrl.set(key, imageUrl);
+  imageCacheByUrl.set(key, normalized);
+  knownImageUrls.add(normalized);
+  imageMissCache.delete(key);
   schedulePersistImages();
+  return normalized;
+}
+
+function recordImageMiss(url: string) {
+  if (!url) return;
+  const key = canonicalizeUrl(url);
+  if (imageMissCache.size >= MAX_IMAGE_MISS_CACHE && !imageMissCache.has(key)) {
+    const oldest = imageMissCache.keys().next().value;
+    if (oldest) imageMissCache.delete(oldest);
+  }
+  imageMissCache.set(key, Date.now() + IMAGE_MISS_TTL_MS);
+}
+
+function isImageMissCached(url: string): boolean {
+  const key = canonicalizeUrl(url);
+  const exp = imageMissCache.get(key);
+  if (!exp) return false;
+  if (Date.now() > exp) {
+    imageMissCache.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function isHotlinkProxyAllowed(rawUrl: string): boolean {
+  if (knownImageUrls.has(rawUrl)) return true;
+  if (memoryEdition?.stories.some((s) => s.imageUrl === rawUrl)) return true;
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return (
+      host.endsWith('.ndtvimg.com') ||
+      host === 'ndtvimg.com' ||
+      host.endsWith('.indianexpress.com') ||
+      host.endsWith('.thgim.com') ||
+      host.endsWith('.etimg.com') ||
+      host.endsWith('.b-cdn.net')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function getProxyReferer(url: URL): string {
+  const host = url.hostname.toLowerCase();
+  if (host.includes('ndtvimg.com')) return 'https://www.ndtv.com/';
+  if (host.includes('indianexpress.com')) return 'https://indianexpress.com/';
+  if (host.includes('thgim.com')) return 'https://www.thehindu.com/';
+  if (host.includes('etimg.com')) return 'https://economictimes.indiatimes.com/';
+  if (host.includes('toiimg.com')) return 'https://timesofindia.indiatimes.com/';
+  if (host.includes('scx1.b-cdn.net') || host.includes('scx2.b-cdn.net')) return 'https://phys.org/';
+  return `${url.protocol}//${url.host}/`;
+}
+
+async function resolveMissingImagesForStories(targetStories: Story[], concurrency = 5): Promise<Record<string, string>> {
+  const results: Record<string, string> = {};
+  const queue: Story[] = [];
+
+  for (const story of targetStories) {
+    const existing = story.imageUrl ? normalizePublisherImageUrl(story.imageUrl) : null;
+    if (existing) {
+      knownImageUrls.add(existing);
+      results[story.id] = existing;
+      continue;
+    }
+    const cached = imageCacheByUrl.get(canonicalizeUrl(story.url));
+    if (cached) {
+      knownImageUrls.add(cached);
+      results[story.id] = cached;
+      continue;
+    }
+    if (!isImageMissCached(story.url)) {
+      queue.push(story);
+    }
+  }
+
+  let idx = 0;
+  const workerCount = Math.min(concurrency, queue.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (idx < queue.length) {
+        const story = queue[idx];
+        idx += 1;
+        const found = await fetchArticleLeadImage(story.id, story.url);
+        if (found) {
+          const saved = storeStoryImage(story.url, found);
+          if (saved) results[story.id] = saved;
+        } else {
+          recordImageMiss(story.url);
+        }
+      }
+    }),
+  );
+
+  if (Object.keys(results).length > 0 && memoryEdition) {
+    memoryEdition = {
+      ...memoryEdition,
+      stories: applyCachedTranslations(memoryEdition.stories),
+    };
+  }
+  return results;
 }
 
 function startImageBackfillIfNeeded(stories: Story[]) {
   const now = Date.now();
   if (inFlightImageBackfill || now - lastImageBackfillAttemptMs < 15 * 60 * 1000) return;
   const missingCount = stories.reduce((count, s) => count + (s.imageUrl ? 0 : 1), 0);
-  if (missingCount < Math.max(8, Math.floor(stories.length * 0.25))) return;
+  if (missingCount < Math.max(8, Math.floor(stories.length * 0.15))) return;
 
   lastImageBackfillAttemptMs = now;
   inFlightImageBackfill = fetchAllFeeds()
-    .then(({ items }) => {
+    .then(async ({ items }) => {
       let added = 0;
       for (const item of items) {
         if (item.imageUrl) {
@@ -147,9 +259,15 @@ function startImageBackfillIfNeeded(stories: Story[]) {
           stories: applyCachedTranslations(memoryEdition.stories),
         };
       }
+      const stillMissing = (memoryEdition?.stories ?? stories)
+        .filter((s) => !s.imageUrl && !isImageMissCached(s.url) && !s.url.includes('news.google.com'))
+        .slice(0, 24);
+      if (stillMissing.length > 0) {
+        await resolveMissingImagesForStories(stillMissing, 4);
+      }
     })
     .catch(() => {
-      // Ignore transient RSS errors during background image backfill.
+      // Ignore transient errors during background image backfill.
     })
     .finally(() => {
       inFlightImageBackfill = null;
@@ -239,17 +357,21 @@ export function injectStoryMeta(
 }
 
 function applyCachedTranslations(stories: Story[]): Story[] {
-  if (translationCache.size === 0 && imageCacheByUrl.size === 0) return stories;
   return stories.map((story) => {
     const cached =
       story.headlineHi && (!story.summaryEn || story.summaryHi)
         ? undefined
         : translationCache.get(story.id);
-    const cachedImage = story.imageUrl
+    const normalizedExisting = story.imageUrl ? normalizePublisherImageUrl(story.imageUrl) : null;
+    const cachedImage = normalizedExisting
       ? undefined
       : imageCacheByUrl.get(canonicalizeUrl(story.url));
-    if (!cached && !cachedImage) return story;
-    return {
+    const finalImage = normalizedExisting || cachedImage || undefined;
+    if (finalImage) knownImageUrls.add(finalImage);
+
+    const imageChanged = finalImage !== story.imageUrl;
+    if (!cached && !imageChanged) return story;
+    const next: Story = {
       ...story,
       ...(cached
         ? {
@@ -257,8 +379,13 @@ function applyCachedTranslations(stories: Story[]): Story[] {
             summaryHi: story.summaryHi || cached.summaryHi,
           }
         : {}),
-      ...(cachedImage ? { imageUrl: cachedImage } : {}),
     };
+    if (finalImage) {
+      next.imageUrl = finalImage;
+    } else {
+      delete next.imageUrl;
+    }
+    return next;
   });
 }
 
@@ -424,6 +551,8 @@ export function createApiApp(): express.Express {
   const translateLimiter = createRateLimiter({ windowMs: 60_000, max: 30, name: 'translate' });
   const ttsLimiter = createRateLimiter({ windowMs: 60_000, max: 25, name: 'tts' });
   const articleLimiter = createRateLimiter({ windowMs: 60_000, max: 40, name: 'article' });
+  const imagesLimiter = createRateLimiter({ windowMs: 60_000, max: 50, name: 'images' });
+  const imageProxyLimiter = createRateLimiter({ windowMs: 60_000, max: 180, name: 'image-proxy' });
 
   // Dynamic XML sitemap listing home page and recent stories for search engines.
   app.get('/sitemap.xml', async (req, res) => {
@@ -576,12 +705,18 @@ export function createApiApp(): express.Express {
     for (const id of requestedIds) {
       const story = byId.get(id) ?? fallbackById.get(id);
       if (!story) continue;
-      if (story.headlineHi && (!story.summaryEn || story.summaryHi)) {
+      const storyHasValidHi =
+        Boolean(story.headlineHi && hasDevanagari(story.headlineHi)) &&
+        (!story.summaryEn.trim() || Boolean(story.summaryHi && hasDevanagari(story.summaryHi)));
+      if (storyHasValidHi) {
         translations[id] = { headlineHi: story.headlineHi, summaryHi: story.summaryHi };
         continue;
       }
       const cached = translationCache.get(id);
-      if (cached) {
+      const cachedValid =
+        Boolean(cached?.headlineHi && hasDevanagari(cached.headlineHi)) &&
+        (!story.summaryEn.trim() || Boolean(cached?.summaryHi && hasDevanagari(cached.summaryHi)));
+      if (cached && cachedValid) {
         translations[id] = cached;
         continue;
       }
@@ -642,17 +777,18 @@ export function createApiApp(): express.Express {
     let summary = story.summaryEn;
 
     if (lang === 'hi') {
-      let hiHeadline = story.headlineHi;
-      let hiSummary = story.summaryHi;
-      if (!hiHeadline || (story.summaryEn && !hiSummary)) {
+      let hiHeadline = story.headlineHi && hasDevanagari(story.headlineHi) ? story.headlineHi : '';
+      let hiSummary = story.summaryHi && hasDevanagari(story.summaryHi) ? story.summaryHi : '';
+      if (!hiHeadline || (story.summaryEn.trim() && !hiSummary)) {
         const cached = translationCache.get(story.id);
-        if (cached) {
+        if (cached && hasDevanagari(cached.headlineHi)) {
           hiHeadline = hiHeadline || cached.headlineHi;
-          hiSummary = hiSummary || cached.summaryHi;
-        } else {
+          hiSummary = hiSummary || (hasDevanagari(cached.summaryHi) ? cached.summaryHi : '');
+        }
+        if (!hiHeadline || (story.summaryEn.trim() && !hiSummary)) {
           const translated = await translateStoriesToHindi([story]);
           const item = translated[story.id];
-          if (item) {
+          if (item && hasDevanagari(item.headlineHi)) {
             storeTranslation(story.id, item);
             hiHeadline = hiHeadline || item.headlineHi;
             hiSummary = hiSummary || item.summaryHi;
@@ -683,7 +819,7 @@ export function createApiApp(): express.Express {
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       audioBase64: synthesized.audioBase64,
-      mimeType: 'audio/wav',
+      mimeType: synthesized.mimeType,
       voice: synthesized.voice,
       headline,
       summary,
@@ -716,7 +852,11 @@ export function createApiApp(): express.Express {
 
     if (lang === 'hi' && paragraphs.length > 0) {
       const cachedHi = articleHiCache.get(story.id);
-      if (cachedHi && cachedHi.length > 0) {
+      const cachedHiValid =
+        cachedHi &&
+        cachedHi.length > 0 &&
+        cachedHi.filter((p) => hasDevanagari(p)).length >= Math.max(1, Math.ceil(cachedHi.length * 0.5));
+      if (cachedHiValid) {
         paragraphs = cachedHi;
         translated = true;
       } else {
@@ -742,6 +882,106 @@ export function createApiApp(): express.Express {
       translated,
       ...(details.imageUrl ? { imageUrl: details.imageUrl } : {}),
     });
+  });
+
+  app.post('/api/images', imagesLimiter, async (req, res) => {
+    const body = req.body as { ids?: unknown } | undefined;
+    if (!Array.isArray(body?.ids)) {
+      res.status(400).json({ error: 'Invalid request body.' });
+      return;
+    }
+    const requestedIds = [
+      ...new Set(
+        body.ids
+          .filter((id): id is string => typeof id === 'string' && VALID_STORY_ID.test(id))
+          .slice(0, 12),
+      ),
+    ];
+    if (requestedIds.length === 0) {
+      res.json({ images: {} });
+      return;
+    }
+    const edition = await getSavedEdition();
+    const byId = new Map<string, Story>((edition?.stories ?? []).map((s) => [s.id, s]));
+    const targetStories = requestedIds
+      .map((id) => byId.get(id))
+      .filter((s): s is Story => Boolean(s));
+
+    const images = await resolveMissingImagesForStories(targetStories, 5);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ images });
+  });
+
+  app.get('/api/image-proxy', imageProxyLimiter, async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    if (!rawUrl || rawUrl.length > 1000) {
+      res.status(400).end();
+      return;
+    }
+    const normalized = normalizePublisherImageUrl(rawUrl);
+    if (!normalized || !isHotlinkProxyAllowed(normalized)) {
+      res.status(403).end();
+      return;
+    }
+
+    let currentUrl = await assertSafePublicUrl(normalized);
+    if (!currentUrl) {
+      res.status(403).end();
+      return;
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    const maxBytes = 4_000_000;
+
+    try {
+      let response: Response | null = null;
+      for (let hops = 0; hops <= 3; hops += 1) {
+        const upstream = await fetch(currentUrl.toString(), {
+          method: 'GET',
+          redirect: 'manual',
+          signal: controller.signal,
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+            Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+            Referer: getProxyReferer(currentUrl),
+          },
+        });
+        if (upstream.status >= 300 && upstream.status < 400) {
+          const location = upstream.headers.get('location');
+          if (!location) break;
+          const safeNext = await assertSafePublicUrl(new URL(location, currentUrl).toString());
+          if (!safeNext) break;
+          currentUrl = safeNext;
+          continue;
+        }
+        response = upstream;
+        break;
+      }
+
+      if (!response || !response.ok) {
+        res.status(404).end();
+        return;
+      }
+      const contentType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() ?? '';
+      if (!contentType.startsWith('image/') && contentType !== 'application/octet-stream') {
+        res.status(415).end();
+        return;
+      }
+      const buf = Buffer.from(await response.arrayBuffer());
+      if (buf.length === 0 || buf.length > maxBytes) {
+        res.status(502).end();
+        return;
+      }
+      res.setHeader('Content-Type', contentType === 'application/octet-stream' ? 'image/webp' : contentType);
+      res.setHeader('Cache-Control', 'public, max-age=86400, s-maxage=86400');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(buf);
+    } catch {
+      res.status(502).end();
+    } finally {
+      clearTimeout(timeout);
+    }
   });
 
   return app;

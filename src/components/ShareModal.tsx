@@ -121,6 +121,9 @@ export function ShareModal({
   const [renderError, setRenderError] = useState<boolean>(false);
   const [feedback, setFeedback] = useState<'none' | 'downloaded' | 'text' | 'link' | 'fallback'>('none');
   const feedbackTimerRef = useRef<number | null>(null);
+  const pushedHistoryRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const newsroomUrl = useMemo(() => {
     if (typeof window === 'undefined' || !storyId) return '';
@@ -161,27 +164,56 @@ export function ShareModal({
     };
   }, []);
 
-  // Lock page scroll & handle Escape inside modal before ArticleDetail sees it.
+  const handleRequestClose = () => {
+    if (pushedHistoryRef.current && typeof window !== 'undefined' && window.history.state?.newsroomView === 'share') {
+      window.history.back();
+      return;
+    }
+    onCloseRef.current();
+  };
+
+  // Lock page scroll, manage mobile Back button history, & handle Escape before ArticleDetail sees it.
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      pushedHistoryRef.current = false;
+      return;
+    }
 
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
+
+    try {
+      if (window.history.state?.newsroomView !== 'share') {
+        window.history.pushState({ newsroomView: 'share' }, '', window.location.href);
+        pushedHistoryRef.current = true;
+      }
+    } catch {
+      pushedHistoryRef.current = false;
+    }
+
+    const onPopState = () => {
+      if (pushedHistoryRef.current) {
+        pushedHistoryRef.current = false;
+        onCloseRef.current();
+      }
+    };
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        onClose();
+        handleRequestClose();
       }
     };
+    window.addEventListener('popstate', onPopState);
     window.addEventListener('keydown', onKeyDown, true);
 
     return () => {
       document.body.style.overflow = prevOverflow;
+      window.removeEventListener('popstate', onPopState);
       window.removeEventListener('keydown', onKeyDown, true);
     };
-  }, [open, onClose]);
+  }, [open]);
 
   // Render PNG share card whenever modal opens or card content/theme changes.
   useEffect(() => {
@@ -313,7 +345,7 @@ export function ShareModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="share-modal-title"
-      onClick={onClose}
+      onClick={handleRequestClose}
     >
       <div
         className="flex max-h-[94dvh] w-full max-w-2xl flex-col border-t border-neutral-200 bg-white dark:border-neutral-800 dark:bg-[#0a0a0a] sm:border"
@@ -329,7 +361,7 @@ export function ShareModal({
           </h3>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleRequestClose}
             aria-label={copy.close}
             className="p-1 text-neutral-600 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400"
           >

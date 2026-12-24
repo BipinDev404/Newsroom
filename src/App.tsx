@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type TouchEvent } from 'react';
 import { doc, getDoc } from 'firebase/firestore';
 import { Bookmark, ChevronDown, ChevronUp, Headphones, Languages, ListOrdered, Search, ThumbsDown, ThumbsUp, X } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from './firebase';
@@ -61,6 +61,7 @@ type ExtendedTab = TabFilter | 'Saved';
 
 const TABS: ExtendedTab[] = ['All', ...CATEGORIES, 'Saved'];
 const PAGE_SIZE = 35;
+const DEVANAGARI_RE = /\p{Script=Devanagari}/u;
 
 const EMPTY_SIGNALS: CategorySignals = {
   World: 0,
@@ -187,7 +188,7 @@ const LABELS = {
       muted: 'म्यूट',
     },
     loadMore: 'और दिखाएं',
-    switchLang: 'Switch to English',
+    switchLang: 'अंग्रेज़ी में बदलें',
     translateStory: 'हिंदी में अनुवाद करें',
     showEnglish: 'अंग्रेज़ी दिखाएं',
     playStory: 'ऑडियो सुनें',
@@ -254,18 +255,18 @@ function formatRelativeTime(iso: string, lang: Language): string {
 }
 
 function needsHindiTranslation(story: Story): boolean {
-  if (!story.headlineHi.trim()) return true;
-  if (story.summaryEn.trim() && !story.summaryHi.trim()) return true;
+  if (!DEVANAGARI_RE.test(story.headlineHi)) return true;
+  if (story.summaryEn.trim() && !DEVANAGARI_RE.test(story.summaryHi)) return true;
   return false;
 }
 
 function getHeadline(story: Story, lang: Language): string {
-  if (lang === 'hi' && story.headlineHi.trim()) return story.headlineHi;
+  if (lang === 'hi' && DEVANAGARI_RE.test(story.headlineHi)) return story.headlineHi;
   return story.headline;
 }
 
 function getSummary(story: Story, lang: Language): string {
-  if (lang === 'hi' && story.summaryHi.trim()) return story.summaryHi;
+  if (lang === 'hi' && DEVANAGARI_RE.test(story.summaryHi)) return story.summaryHi;
   return story.summaryEn;
 }
 
@@ -583,6 +584,9 @@ function NewsroomApp() {
   const deepLinkHandledRef = useRef(false);
   const attemptedTranslateRef = useRef<Set<string>>(new Set());
   const inFlightTranslateRef = useRef(false);
+  const attemptedImagesRef = useRef<Set<string>>(new Set());
+  const inFlightImagesRef = useRef(false);
+  const [imageBatchTick, setImageBatchTick] = useState(0);
   const globalSignalsRef = useRef<CategorySignals>(EMPTY_SIGNALS);
   const votesRef = useRef<VotesMap>(votes);
   const savedStoriesRef = useRef<StorySnapshot[]>(savedStories);
@@ -594,6 +598,12 @@ function NewsroomApp() {
   const updatedAtRef = useRef<string>(updatedAt);
   const storiesFingerprintRef = useRef<string>('');
   const listenQueueRef = useRef<Story[]>([]);
+  const selectedStoryIdRef = useRef<string | null>(selectedStoryId);
+  const digestOpenRef = useRef<boolean>(digestOpen);
+  const articleHistoryPushedRef = useRef<boolean>(false);
+  const digestHistoryPushedRef = useRef<boolean>(false);
+  const tabButtonsRef = useRef<Record<string, HTMLButtonElement | null>>({});
+  const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
 
   globalSignalsRef.current = globalSignals;
   votesRef.current = votes;
@@ -604,6 +614,8 @@ function NewsroomApp() {
   keywordsRef.current = keywords;
   mutedRef.current = muted;
   updatedAtRef.current = updatedAt;
+  selectedStoryIdRef.current = selectedStoryId;
+  digestOpenRef.current = digestOpen;
 
   const announce = (msg: string) => {
     setSrAnnouncement('');
@@ -654,7 +666,7 @@ function NewsroomApp() {
 
   const handleTranslateCard = async (story: Story) => {
     const currentDisplayLang: Language = cardLangOverrides[story.id] ?? lang;
-    if (currentDisplayLang === 'hi') {
+    if (currentDisplayLang === 'hi' && !needsHindiTranslation(story)) {
       setCardLangOverrides((prev) => ({ ...prev, [story.id]: 'en' }));
       return;
     }
@@ -690,7 +702,7 @@ function NewsroomApp() {
           translations?: Record<string, { headlineHi: string; summaryHi: string }>;
         };
         const item = data.translations?.[story.id];
-        if (item && item.headlineHi) {
+        if (item && DEVANAGARI_RE.test(item.headlineHi)) {
           setStories((prev) =>
             prev.map((s) =>
               s.id === story.id
@@ -804,15 +816,19 @@ function NewsroomApp() {
     rerankTailAfterStory(story.id, votesRef.current, savedStoriesRef.current, signalsRef.current, nextReads);
   };
 
+  const buildStoryUrl = (storyId: string | null): string => {
+    const nextUrl = new URL(window.location.href);
+    if (storyId) {
+      nextUrl.searchParams.set('story', storyId);
+    } else {
+      nextUrl.searchParams.delete('story');
+    }
+    return nextUrl.toString();
+  };
+
   const updateUrlStoryParam = (storyId: string | null) => {
     try {
-      const nextUrl = new URL(window.location.href);
-      if (storyId) {
-        nextUrl.searchParams.set('story', storyId);
-      } else {
-        nextUrl.searchParams.delete('story');
-      }
-      window.history.replaceState(null, '', nextUrl.toString());
+      window.history.replaceState(null, '', buildStoryUrl(storyId));
     } catch {
       // Ignore history API restrictions.
     }
@@ -822,18 +838,84 @@ function NewsroomApp() {
     savedScrollYRef.current = window.scrollY;
     setSelectedStoryId(story.id);
     setHeaderVisible(true);
-    updateUrlStoryParam(story.id);
+    try {
+      const nextUrl = buildStoryUrl(story.id);
+      if (selectedStoryIdRef.current) {
+        window.history.replaceState({ newsroomView: 'article', storyId: story.id }, '', nextUrl);
+      } else {
+        window.history.pushState({ newsroomView: 'article', storyId: story.id }, '', nextUrl);
+        articleHistoryPushedRef.current = true;
+      }
+    } catch {
+      updateUrlStoryParam(story.id);
+    }
     recordReadIntent(story, 'read');
     window.scrollTo({ top: 0 });
   };
 
   const handleCloseDetail = () => {
+    if (
+      articleHistoryPushedRef.current &&
+      typeof window !== 'undefined' &&
+      window.history.state?.newsroomView === 'article'
+    ) {
+      window.history.back();
+      return;
+    }
+    articleHistoryPushedRef.current = false;
     setSelectedStoryId(null);
     updateUrlStoryParam(null);
     const restoreY = savedScrollYRef.current;
     window.requestAnimationFrame(() => {
       window.scrollTo({ top: restoreY });
     });
+  };
+
+  const handleOpenDigest = () => {
+    setDigestOpen(true);
+    try {
+      if (window.history.state?.newsroomView !== 'digest') {
+        window.history.pushState({ newsroomView: 'digest' }, '', window.location.href);
+        digestHistoryPushedRef.current = true;
+      }
+    } catch {
+      digestHistoryPushedRef.current = false;
+    }
+  };
+
+  const handleCloseDigest = () => {
+    if (
+      digestHistoryPushedRef.current &&
+      typeof window !== 'undefined' &&
+      window.history.state?.newsroomView === 'digest'
+    ) {
+      window.history.back();
+      return;
+    }
+    digestHistoryPushedRef.current = false;
+    setDigestOpen(false);
+  };
+
+  const handleOpenStoryFromDigest = (story: Story) => {
+    savedScrollYRef.current = window.scrollY;
+    setDigestOpen(false);
+    setSelectedStoryId(story.id);
+    setHeaderVisible(true);
+    try {
+      const nextUrl = buildStoryUrl(story.id);
+      if (digestHistoryPushedRef.current && window.history.state?.newsroomView === 'digest') {
+        window.history.replaceState({ newsroomView: 'article', storyId: story.id }, '', nextUrl);
+        digestHistoryPushedRef.current = false;
+        articleHistoryPushedRef.current = true;
+      } else {
+        window.history.pushState({ newsroomView: 'article', storyId: story.id }, '', nextUrl);
+        articleHistoryPushedRef.current = true;
+      }
+    } catch {
+      updateUrlStoryParam(story.id);
+    }
+    recordReadIntent(story, 'read');
+    window.scrollTo({ top: 0 });
   };
 
   const handleOpenOriginal = (story: Story) => {
@@ -863,6 +945,7 @@ function NewsroomApp() {
     setListenOpen(true);
     setHeaderVisible(true);
     announce(copy.digest);
+    handleCloseDigest();
   };
 
   const handleAddKeyword = (e: FormEvent<HTMLFormElement>) => {
@@ -1149,6 +1232,106 @@ function NewsroomApp() {
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
   }, [tab, query]);
+
+  // Keep the active category tab scrolled into view on mobile (e.g., after swiping).
+  useEffect(() => {
+    if (selectedStoryId) return;
+    const btn = tabButtonsRef.current[tab];
+    if (btn) {
+      btn.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+    }
+  }, [tab, selectedStoryId]);
+
+  // Handle mobile hardware Back button so Back closes open modals/articles instead of exiting the site.
+  useEffect(() => {
+    const onPopState = (e: PopStateEvent) => {
+      const state = e.state as { newsroomView?: string; storyId?: string } | null;
+
+      if (state?.newsroomView === 'share') {
+        return;
+      }
+
+      if (state?.newsroomView === 'digest') {
+        setDigestOpen(true);
+        return;
+      }
+
+      if (digestOpenRef.current) {
+        digestHistoryPushedRef.current = false;
+        setDigestOpen(false);
+        return;
+      }
+
+      const urlStoryId = (() => {
+        try {
+          return new URLSearchParams(window.location.search).get('story');
+        } catch {
+          return null;
+        }
+      })();
+      const targetStoryId = state?.newsroomView === 'article' ? state.storyId ?? urlStoryId : urlStoryId;
+
+      if (targetStoryId) {
+        setSelectedStoryId(targetStoryId);
+        return;
+      }
+
+      if (selectedStoryIdRef.current) {
+        articleHistoryPushedRef.current = false;
+        setSelectedStoryId(null);
+        const restoreY = savedScrollYRef.current;
+        window.requestAnimationFrame(() => {
+          window.scrollTo({ top: restoreY });
+        });
+      }
+    };
+
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const handleMainTouchStart = (e: TouchEvent<HTMLElement>) => {
+    if (selectedStoryId || digestOpen || searchOpen) {
+      touchStartRef.current = null;
+      return;
+    }
+    if (e.touches.length !== 1) {
+      touchStartRef.current = null;
+      return;
+    }
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('nav, [role="tablist"], [role="region"], input, textarea, select, [data-no-swipe="true"]')) {
+      touchStartRef.current = null;
+      return;
+    }
+    const t = e.touches[0];
+    touchStartRef.current = { x: t.clientX, y: t.clientY, time: Date.now() };
+  };
+
+  const handleMainTouchEnd = (e: TouchEvent<HTMLElement>) => {
+    const start = touchStartRef.current;
+    touchStartRef.current = null;
+    if (!start || selectedStoryId || digestOpen || searchOpen) return;
+    const t = e.changedTouches[0];
+    if (!t) return;
+    const dx = t.clientX - start.x;
+    const dy = t.clientY - start.y;
+    const dt = Date.now() - start.time;
+    if (dt > 650 || Math.abs(dx) < 65 || Math.abs(dx) <= Math.abs(dy) * 1.6) return;
+
+    const currentIdx = TABS.indexOf(tab);
+    if (currentIdx === -1) return;
+    const nextIdx = dx < 0 ? currentIdx + 1 : currentIdx - 1;
+    if (nextIdx < 0 || nextIdx >= TABS.length) return;
+
+    const nextTab = TABS[nextIdx];
+    setTab(nextTab);
+    setHeaderVisible(true);
+    announce(copy.tabs[nextTab]);
+    if (window.scrollY > 180) {
+      window.scrollTo({ top: 0 });
+    }
+  };
 
   const fetchFromServer = async (isPoll = false) => {
     if (!isPoll) {
@@ -1659,7 +1842,15 @@ function NewsroomApp() {
   useEffect(() => {
     if (lang !== 'hi' || loading || inFlightTranslateRef.current) return;
 
-    const missingStories = visibleStories
+    const seenCandidateIds = new Set<string>();
+    const candidatePool: Story[] = [];
+    for (const story of [...visibleStories, ...digestCandidates]) {
+      if (seenCandidateIds.has(story.id)) continue;
+      seenCandidateIds.add(story.id);
+      candidatePool.push(story);
+    }
+
+    const missingStories = candidatePool
       .filter(
         (story) =>
           needsHindiTranslation(story) &&
@@ -1698,9 +1889,9 @@ function NewsroomApp() {
       })
       .then((data) => {
         const translations = data.translations ?? {};
-        // Allow retry for any stories that came back empty in this batch.
         for (const id of missingIds) {
-          if (!translations[id]?.headlineHi) {
+          const translatedHeadline = translations[id]?.headlineHi ?? '';
+          if (!DEVANAGARI_RE.test(translatedHeadline)) {
             attemptedTranslateRef.current.delete(id);
           }
         }
@@ -1747,7 +1938,74 @@ function NewsroomApp() {
     return () => {
       cancelled = true;
     };
-  }, [lang, loading, visibleStories]);
+  }, [lang, loading, visibleStories, digestCandidates]);
+
+  // Lazily fetch real og:image publisher photos for visible stories that didn't include RSS images.
+  useEffect(() => {
+    if (loading || inFlightImagesRef.current || selectedStoryId) return;
+
+    const missingIds: string[] = [];
+    const seen = new Set<string>();
+    for (const story of [...visibleStories, ...digestCandidates]) {
+      if (missingIds.length >= 10) break;
+      if (seen.has(story.id) || story.imageUrl || attemptedImagesRef.current.has(story.id)) continue;
+      if (story.url && story.url.includes('news.google.com')) continue;
+      seen.add(story.id);
+      missingIds.push(story.id);
+    }
+
+    if (missingIds.length === 0) return;
+
+    for (const id of missingIds) {
+      attemptedImagesRef.current.add(id);
+    }
+    inFlightImagesRef.current = true;
+    let cancelled = false;
+
+    fetch('/api/images', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: missingIds }),
+    })
+      .then(async (res) => {
+        if (!res.ok) return null;
+        return (await res.json()) as { images?: Record<string, string> };
+      })
+      .then((data) => {
+        const images = data?.images ?? {};
+        if (Object.keys(images).length === 0) return;
+        setStories((prev) =>
+          prev.map((story) =>
+            !story.imageUrl && images[story.id] ? { ...story, imageUrl: images[story.id] } : story,
+          ),
+        );
+        setSavedStories((prev) => {
+          let changed = false;
+          const updated = prev.map((snap) => {
+            if (!snap.imageUrl && images[snap.id]) {
+              changed = true;
+              return { ...snap, imageUrl: images[snap.id] };
+            }
+            return snap;
+          });
+          if (changed) saveSavedStories(updated);
+          return changed ? updated : prev;
+        });
+      })
+      .catch(() => {
+        // Leave attempted IDs marked so we don't spam failing fetches.
+      })
+      .finally(() => {
+        inFlightImagesRef.current = false;
+        if (!cancelled) {
+          setImageBatchTick((prev) => prev + 1);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [loading, selectedStoryId, visibleStories, digestCandidates, imageBatchTick]);
 
   const formattedUpdated = updatedAt ? formatUpdatedTime(updatedAt, lang) : '';
 
@@ -1778,7 +2036,7 @@ function NewsroomApp() {
               <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
                 <button
                   type="button"
-                  onClick={() => setDigestOpen(true)}
+                  onClick={handleOpenDigest}
                   aria-label={copy.digest}
                   title={copy.digest}
                   className="flex h-9 w-9 items-center justify-center text-neutral-700 hover:text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-300 dark:hover:text-blue-400 dark:focus-visible:outline-blue-400"
@@ -1923,10 +2181,17 @@ function NewsroomApp() {
                 return (
                   <button
                     key={item}
+                    ref={(el) => {
+                      tabButtonsRef.current[item] = el;
+                    }}
                     type="button"
                     onClick={() => {
                       setTab(item);
-                      if (selectedStoryId) setSelectedStoryId(null);
+                      if (selectedStoryId) {
+                        articleHistoryPushedRef.current = false;
+                        setSelectedStoryId(null);
+                        updateUrlStoryParam(null);
+                      }
                     }}
                     aria-current={active ? 'page' : undefined}
                     className={
@@ -1949,7 +2214,7 @@ function NewsroomApp() {
           {srAnnouncement}
         </div>
 
-        <main>
+        <main onTouchStart={handleMainTouchStart} onTouchEnd={handleMainTouchEnd}>
           {selectedStoryId && activityById.get(selectedStoryId) ? (
             (() => {
               const activeStory = activityById.get(selectedStoryId)!;
@@ -2206,8 +2471,8 @@ function NewsroomApp() {
           stories={digestCandidates}
           uiLang={lang}
           categoryLabels={copy.categories}
-          onClose={() => setDigestOpen(false)}
-          onOpenStory={handleOpenStory}
+          onClose={handleCloseDigest}
+          onOpenStory={handleOpenStoryFromDigest}
           onListenDigest={handleListenDigest}
         />
 

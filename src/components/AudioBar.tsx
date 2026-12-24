@@ -30,13 +30,15 @@ const VOICE_LABELS: Record<Language, Record<VoiceName, string>> = {
     Fenrir: 'Fenrir (Warm)',
   },
   hi: {
-    Zephyr: 'Zephyr (सौम्य)',
-    Kore: 'Kore (स्पष्ट)',
-    Puck: 'Puck (सहज)',
-    Charon: 'Charon (गंभीर)',
-    Fenrir: 'Fenrir (शांत)',
+    Zephyr: 'ज़ेफ़िर (सौम्य)',
+    Kore: 'कोर (स्पष्ट)',
+    Puck: 'पक (सहज)',
+    Charon: 'कैरोन (गंभीर)',
+    Fenrir: 'फेनरिर (शांत)',
   },
 };
+
+const DEVANAGARI_RE = /\p{Script=Devanagari}/u;
 
 const DEFAULT_VOICE: Record<Language, VoiceName> = {
   en: 'Zephyr',
@@ -84,6 +86,7 @@ const COPY = {
     speed: 'Speed',
     changeCat: 'Categories',
     close: 'Close player',
+    audioError: 'Audio unavailable. Tap play to retry.',
   },
   hi: {
     chooseTitle: 'सुनने के लिए श्रेणी चुनें',
@@ -105,6 +108,7 @@ const COPY = {
     speed: 'गति',
     changeCat: 'श्रेणियाँ',
     close: 'प्लेयर बंद करें',
+    audioError: 'ऑडियो उपलब्ध नहीं है। पुनः चलाने के लिए प्ले दबाएं।',
   },
 };
 
@@ -177,6 +181,7 @@ export function AudioBar({
   const [isPlaying, setIsPlaying] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [finished, setFinished] = useState(false);
+  const [audioError, setAudioError] = useState(false);
   const [displayHeadline, setDisplayHeadline] = useState('');
   const [speed, setSpeed] = useState<number>(() => loadStoredSpeed());
   const [voicesByLang, setVoicesByLang] = useState<Record<Language, VoiceName>>(() => ({
@@ -193,6 +198,11 @@ export function AudioBar({
   const ttsCooldownUntilRef = useRef(0);
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
   const voicesRef = useRef<SpeechSynthesisVoice[]>([]);
+  const queueRef = useRef<Story[]>(queue);
+  const indexRef = useRef(index);
+
+  queueRef.current = queue;
+  indexRef.current = index;
 
   const copy = COPY[lang];
   const currentStory = listenCategory ? (queue[index] ?? null) : null;
@@ -255,6 +265,7 @@ export function AudioBar({
       setIsPlaying(false);
       setIsLoading(false);
       setFinished(false);
+      setAudioError(false);
       setIndex(0);
       setDisplayHeadline('');
       onActiveStoryChange?.(null);
@@ -263,6 +274,7 @@ export function AudioBar({
     const targetIdx = startStoryId ? queue.findIndex((s) => s.id === startStoryId) : -1;
     setIndex(targetIdx >= 0 ? targetIdx : 0);
     setFinished(false);
+    setAudioError(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [listenOpen, listenCategory, startStoryId, playToken]);
 
@@ -316,7 +328,7 @@ export function AudioBar({
           body: JSON.stringify({ id: story.id, lang: clipLang, voice: clipVoice }),
         });
         if (res.status === 429) {
-          ttsCooldownUntilRef.current = Date.now() + 60 * 1000;
+          ttsCooldownUntilRef.current = Date.now() + 15 * 1000;
           return null;
         }
         if (!res.ok) return null;
@@ -326,10 +338,13 @@ export function AudioBar({
           headline?: string;
         };
         if (!data.audioBase64) return null;
-        const url = base64ToObjectUrl(data.audioBase64, data.mimeType || 'audio/wav');
+        const url = base64ToObjectUrl(data.audioBase64, data.mimeType || 'audio/mpeg');
         const headline =
-          data.headline ||
-          (clipLang === 'hi' && story.headlineHi ? story.headlineHi : story.headline);
+          data.headline && (clipLang !== 'hi' || DEVANAGARI_RE.test(data.headline))
+            ? data.headline
+            : clipLang === 'hi' && DEVANAGARI_RE.test(story.headlineHi)
+              ? story.headlineHi
+              : story.headline;
         const entry = { url, headline };
 
         if (blobCacheRef.current.size >= 28) {
@@ -353,27 +368,87 @@ export function AudioBar({
     return promise;
   };
 
-  const speakFallback = (story: Story, clipLang: Language, runId: number) => {
-    if (!('speechSynthesis' in window)) {
+  const advanceToNextOrFinish = () => {
+    const nextIdx = indexRef.current + 1;
+    if (nextIdx < queueRef.current.length) {
+      setIndex(nextIdx);
+    } else {
       setIsPlaying(false);
-      setIsLoading(false);
+      setFinished(true);
+    }
+  };
+
+  const speakFallback = async (story: Story, clipLang: Language, runId: number) => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      if (activeRunIdRef.current === runId) {
+        setIsPlaying(false);
+        setIsLoading(false);
+        setAudioError(true);
+      }
       return;
     }
 
-    const headline = clipLang === 'hi' && story.headlineHi ? story.headlineHi : story.headline;
-    const summary = clipLang === 'hi' && story.summaryHi ? story.summaryHi : story.summaryEn;
+    let headline =
+      clipLang === 'hi' && DEVANAGARI_RE.test(story.headlineHi)
+        ? story.headlineHi
+        : story.headline;
+    let summary =
+      clipLang === 'hi' && DEVANAGARI_RE.test(story.summaryHi)
+        ? story.summaryHi
+        : story.summaryEn;
+
+    if (
+      clipLang === 'hi' &&
+      (!DEVANAGARI_RE.test(headline) || (story.summaryEn.trim() && !DEVANAGARI_RE.test(summary)))
+    ) {
+      try {
+        const res = await fetch('/api/translate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ids: [story.id],
+            items: [
+              {
+                id: story.id,
+                headline: story.headline,
+                summaryEn: story.summaryEn,
+              },
+            ],
+          }),
+        });
+        if (activeRunIdRef.current !== runId) return;
+        if (res.ok) {
+          const data = (await res.json()) as {
+            translations?: Record<string, { headlineHi?: string; summaryHi?: string }>;
+          };
+          const translated = data.translations?.[story.id];
+          if (translated?.headlineHi && DEVANAGARI_RE.test(translated.headlineHi)) {
+            headline = translated.headlineHi;
+          }
+          if (translated?.summaryHi && DEVANAGARI_RE.test(translated.summaryHi)) {
+            summary = translated.summaryHi;
+          }
+        }
+      } catch {
+        // Proceed with best available text.
+      }
+    }
+
+    if (activeRunIdRef.current !== runId) return;
     setDisplayHeadline(headline);
 
-    const separator = clipLang === 'hi' ? '। ' : '. ';
+    const hasHindiText = DEVANAGARI_RE.test(headline) || DEVANAGARI_RE.test(summary);
+    const useHindiVoice = clipLang === 'hi' && hasHindiText;
+    const separator = useHindiVoice ? '। ' : '. ';
     const cleanText = summary ? `${headline}${separator}${summary}` : headline;
     const utterance = new SpeechSynthesisUtterance(cleanText);
-    utterance.lang = clipLang === 'hi' ? 'hi-IN' : 'en-US';
+    utterance.lang = useHindiVoice ? 'hi-IN' : 'en-IN';
     utterance.rate = speed;
 
     const loaded = voicesRef.current.length > 0 ? voicesRef.current : window.speechSynthesis.getVoices();
     const candidates = loaded
       .filter((v) =>
-        clipLang === 'hi' ? v.lang.toLowerCase().startsWith('hi') : v.lang.toLowerCase().startsWith('en'),
+        useHindiVoice ? v.lang.toLowerCase().startsWith('hi') : v.lang.toLowerCase().startsWith('en'),
       )
       .sort((a, b) => {
         const score = (v: SpeechSynthesisVoice) => {
@@ -382,8 +457,8 @@ export function AudioBar({
           if (/natural|neural|online|premium|enhanced/i.test(name)) pts += 4;
           if (/google/i.test(name)) pts += 3;
           if (/samantha|daniel|lekha|rishi|heera|kalpana|swara|madhur|neerja/i.test(name)) pts += 2;
-          if (clipLang === 'en' && /en-(us|in|gb)/i.test(v.lang)) pts += 1;
-          if (clipLang === 'hi' && /hi-in/i.test(v.lang)) pts += 1;
+          if (!useHindiVoice && /en-(in|us|gb)/i.test(v.lang)) pts += 1;
+          if (useHindiVoice && /hi-in/i.test(v.lang)) pts += 1;
           return pts;
         };
         return score(b) - score(a);
@@ -398,28 +473,31 @@ export function AudioBar({
     utterance.onend = () => {
       if (activeRunIdRef.current !== runId) return;
       utteranceRef.current = null;
-      if (index + 1 < queue.length) {
-        setIndex((prev) => prev + 1);
-      } else {
-        setIsPlaying(false);
-        setFinished(true);
-      }
+      advanceToNextOrFinish();
     };
     utterance.onerror = () => {
       if (activeRunIdRef.current !== runId) return;
       utteranceRef.current = null;
       setIsPlaying(false);
       setIsLoading(false);
+      setAudioError(true);
     };
 
-    window.speechSynthesis.cancel();
-    if (window.speechSynthesis.paused) {
-      window.speechSynthesis.resume();
+    try {
+      window.speechSynthesis.cancel();
+      if (window.speechSynthesis.paused) {
+        window.speechSynthesis.resume();
+      }
+      utteranceRef.current = utterance;
+      setIsLoading(false);
+      setAudioError(false);
+      setIsPlaying(true);
+      window.speechSynthesis.speak(utterance);
+    } catch {
+      setIsPlaying(false);
+      setIsLoading(false);
+      setAudioError(true);
     }
-    utteranceRef.current = utterance;
-    setIsLoading(false);
-    setIsPlaying(true);
-    window.speechSynthesis.speak(utterance);
   };
 
   useEffect(() => {
@@ -428,8 +506,11 @@ export function AudioBar({
     stopAllAudio();
     const runId = activeRunIdRef.current;
     setIsLoading(true);
+    setAudioError(false);
     setDisplayHeadline(
-      lang === 'hi' && currentStory.headlineHi ? currentStory.headlineHi : currentStory.headline,
+      lang === 'hi' && DEVANAGARI_RE.test(currentStory.headlineHi)
+        ? currentStory.headlineHi
+        : currentStory.headline,
     );
 
     void (async () => {
@@ -437,7 +518,7 @@ export function AudioBar({
       if (activeRunIdRef.current !== runId) return;
 
       if (!clip) {
-        speakFallback(currentStory, lang, runId);
+        await speakFallback(currentStory, lang, runId);
         return;
       }
 
@@ -452,25 +533,22 @@ export function AudioBar({
       }
       audio.onended = () => {
         if (activeRunIdRef.current !== runId) return;
-        if (index + 1 < queue.length) {
-          setIndex((prev) => prev + 1);
-        } else {
-          setIsPlaying(false);
-          setFinished(true);
-        }
+        advanceToNextOrFinish();
       };
       audio.onerror = () => {
         if (activeRunIdRef.current !== runId) return;
-        speakFallback(currentStory, lang, runId);
+        void speakFallback(currentStory, lang, runId);
       };
 
       try {
         await audio.play();
         if (activeRunIdRef.current !== runId) return;
         setIsPlaying(true);
+        setAudioError(false);
       } catch {
         if (activeRunIdRef.current !== runId) return;
         setIsPlaying(false);
+        setAudioError(true);
       } finally {
         if (activeRunIdRef.current === runId) {
           setIsLoading(false);
@@ -489,6 +567,7 @@ export function AudioBar({
   ];
 
   const handleTogglePlayPause = () => {
+    setAudioError(false);
     if (finished) {
       setIndex(0);
       setFinished(false);
@@ -498,8 +577,21 @@ export function AudioBar({
     const audio = audioRef.current;
     if (audio && audio.getAttribute('src')) {
       if (audio.paused) {
-        void audio.play();
-        setIsPlaying(true);
+        void audio
+          .play()
+          .then(() => {
+            setIsPlaying(true);
+            setAudioError(false);
+          })
+          .catch(() => {
+            setIsPlaying(false);
+            if (currentStory) {
+              const runId = ++activeRunIdRef.current;
+              void speakFallback(currentStory, lang, runId);
+            } else {
+              setAudioError(true);
+            }
+          });
       } else {
         audio.pause();
         setIsPlaying(false);
@@ -516,8 +608,35 @@ export function AudioBar({
         setIsPlaying(false);
       } else if (currentStory) {
         const runId = ++activeRunIdRef.current;
-        speakFallback(currentStory, lang, runId);
+        setIsLoading(true);
+        void (async () => {
+          ttsCooldownUntilRef.current = 0;
+          const clip = await fetchClip(currentStory, lang, activeVoice);
+          if (activeRunIdRef.current !== runId) return;
+          if (clip && audioRef.current) {
+            const el = audioRef.current;
+            setDisplayHeadline(clip.headline);
+            el.src = clip.url;
+            el.playbackRate = speed;
+            el.onended = () => {
+              if (activeRunIdRef.current !== runId) return;
+              advanceToNextOrFinish();
+            };
+            try {
+              await el.play();
+              if (activeRunIdRef.current !== runId) return;
+              setIsPlaying(true);
+              setIsLoading(false);
+              return;
+            } catch {
+              // Fall back to speech synthesis below.
+            }
+          }
+          await speakFallback(currentStory, lang, runId);
+        })();
       }
+    } else if (currentStory) {
+      setAudioError(true);
     }
   };
 
@@ -666,6 +785,12 @@ export function AudioBar({
           <p className="text-base font-semibold leading-snug text-neutral-950 dark:text-neutral-50 sm:text-lg [text-wrap:balance]">
             {displayHeadline}
           </p>
+
+          {audioError && !isLoading && !isPlaying && (
+            <p role="alert" className="text-xs text-blue-700 dark:text-blue-400">
+              {copy.audioError}
+            </p>
+          )}
 
           {/* Row 3: Playback controls + Open article + Like / Dislike / Save */}
           <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">

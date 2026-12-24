@@ -13,6 +13,8 @@ interface DigestModalProps {
   onListenDigest: (stories: Story[]) => void;
 }
 
+const DEVANAGARI_RE = /\p{Script=Devanagari}/u;
+
 function getDigestTitle(lang: Language): { title: string; listen: string; close: string; empty: string } {
   const hour = new Date().getHours();
   if (lang === 'hi') {
@@ -91,7 +93,6 @@ export function DigestModal({
                 type="button"
                 onClick={() => {
                   onListenDigest(topFive);
-                  onClose();
                 }}
                 className="flex items-center gap-1.5 bg-blue-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:bg-blue-500 dark:text-neutral-950 dark:hover:bg-blue-400 dark:focus-visible:outline-blue-400"
               >
@@ -116,14 +117,13 @@ export function DigestModal({
           ) : (
             <ol className="divide-y divide-neutral-200 dark:divide-neutral-800">
               {topFive.map((story, idx) => {
-                const headline = uiLang === 'hi' && story.headlineHi ? story.headlineHi : story.headline;
-                const summary = uiLang === 'hi' && story.summaryHi ? story.summaryHi : story.summaryEn;
+                const headline = uiLang === 'hi' && DEVANAGARI_RE.test(story.headlineHi) ? story.headlineHi : story.headline;
+                const summary = uiLang === 'hi' && DEVANAGARI_RE.test(story.summaryHi) ? story.summaryHi : story.summaryEn;
                 return (
                   <li key={story.id} className="py-4">
                     <button
                       type="button"
                       onClick={() => {
-                        onClose();
                         onOpenStory(story);
                       }}
                       className="flex w-full items-start gap-3.5 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:focus-visible:outline-blue-400"

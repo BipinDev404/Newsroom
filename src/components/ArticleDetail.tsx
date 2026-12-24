@@ -70,6 +70,8 @@ const COPY = {
   },
 };
 
+const DEVANAGARI_RE = /\p{Script=Devanagari}/u;
+
 function getSafeHref(url: string): string | null {
   try {
     const parsed = new URL(url);
@@ -134,8 +136,8 @@ export function ArticleDetail({
   const [fetchedImageUrl, setFetchedImageUrl] = useState<string | undefined>(undefined);
   const [shareOpen, setShareOpen] = useState<boolean>(false);
 
-  const headline = isHindiView && story.headlineHi.trim() ? story.headlineHi : story.headline;
-  const summary = isHindiView && story.summaryHi.trim() ? story.summaryHi : story.summaryEn;
+  const headline = isHindiView && DEVANAGARI_RE.test(story.headlineHi) ? story.headlineHi : story.headline;
+  const summary = isHindiView && DEVANAGARI_RE.test(story.summaryHi) ? story.summaryHi : story.summaryEn;
   const formattedDate = formatPublishedDate(story.publishedAt, uiLang);
 
   // Close cleanly with Escape key (let ShareModal consume Escape first when open).

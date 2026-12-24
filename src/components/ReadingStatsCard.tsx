@@ -106,7 +106,15 @@ export function ReadingStatsCard({
             {stats.last7Days.map((day) => (
               <div key={day.dateKey} className="flex flex-col items-center gap-1">
                 <span
-                  aria-label={`${day.dateKey}: ${day.active ? 'active' : 'inactive'}`}
+                  aria-label={`${day.dateKey}: ${
+                    day.active
+                      ? lang === 'hi'
+                        ? 'सक्रिय'
+                        : 'active'
+                      : lang === 'hi'
+                        ? 'निष्क्रिय'
+                        : 'inactive'
+                  }`}
                   className={
                     day.active
                       ? 'block h-3.5 w-3.5 bg-blue-700 dark:bg-blue-400'
