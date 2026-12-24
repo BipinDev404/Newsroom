@@ -27,3 +27,46 @@ body {
 .no-scrollbar::-webkit-scrollbar {
   display: none;
 }
+
+@keyframes ticker-scroll {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.ticker-track {
+  display: flex;
+  width: max-content;
+  animation: ticker-scroll 65s linear infinite;
+  will-change: transform;
+}
+
+.ticker-paused {
+  animation-play-state: paused;
+}
+
+.ticker-viewport:hover .ticker-track,
+.ticker-viewport:focus-within .ticker-track {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ticker-viewport {
+    overflow-x: auto;
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+  .ticker-viewport::-webkit-scrollbar {
+    display: none;
+  }
+  .ticker-track {
+    animation: none;
+  }
+  .ticker-duplicate {
+    display: none;
+  }
+}
+

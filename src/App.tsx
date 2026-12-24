@@ -9,6 +9,7 @@ import { Bookmark, ChevronDown, ChevronUp, Headphones, Languages, ListOrdered, S
 import { db, handleFirestoreError, OperationType } from './firebase';
 import { AudioBar, type ListenCategory } from './components/AudioBar';
 import { ArticleDetail } from './components/ArticleDetail';
+import { BreakingTicker } from './components/BreakingTicker';
 import { DigestModal } from './components/DigestModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { NewsImage } from './components/NewsImage';
@@ -1906,10 +1907,17 @@ function NewsroomApp() {
           />
 
           {!selectedStoryId && (
-            <nav
-              aria-label={lang === 'hi' ? 'श्रेणियाँ' : 'Categories'}
-              className="no-scrollbar flex items-center gap-6 overflow-x-auto border-b border-neutral-200 dark:border-neutral-800"
-            >
+            <>
+              <BreakingTicker
+                stories={stories}
+                mutedTerms={muted}
+                lang={lang}
+                onOpenStory={handleOpenStory}
+              />
+              <nav
+                aria-label={lang === 'hi' ? 'श्रेणियाँ' : 'Categories'}
+                className="no-scrollbar flex items-center gap-6 overflow-x-auto border-b border-neutral-200 dark:border-neutral-800"
+              >
               {TABS.map((item) => {
                 const active = tab === item;
                 return (
@@ -1931,7 +1939,8 @@ function NewsroomApp() {
                   </button>
                 );
               })}
-            </nav>
+              </nav>
+            </>
           )}
           <OfflineBanner lang={lang} />
         </div>
