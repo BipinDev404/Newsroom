@@ -3,9 +3,9 @@ import crypto from 'node:crypto';
 import { CATEGORIES, type Category, type CategorySignals, type Story } from '../src/types.ts';
 import type { RawFeedItem } from './feeds.ts';
 
-const MAX_STORIES_PER_CATEGORY = 100;
+const MAX_STORIES_PER_CATEGORY = 120;
 const GEMINI_BATCH_SIZE = 60; // balanced unsummarized batch across 8 categories
-const RETENTION_WINDOW_MS = 36 * 60 * 60 * 1000;
+export const RETENTION_WINDOW_MS = 7 * 24 * 60 * 60 * 1000; // 1 week max retention
 const VALID_CATEGORIES = new Set<Category>(CATEGORIES);
 const DEFAULT_GEMINI_COOLDOWN_MS = 10 * 60 * 1000;
 const MAX_GEMINI_COOLDOWN_MS = 24 * 60 * 60 * 1000;
@@ -162,12 +162,22 @@ function computeCategoryCaps(globalSignals?: CategorySignals): Record<Category, 
   return caps;
 }
 
+export function pruneExpiredStories(stories: Story[], nowMs = Date.now()): Story[] {
+  const cutoffMs = nowMs - RETENTION_WINDOW_MS;
+  return stories.filter((story) => {
+    const ms = Date.parse(story.publishedAt);
+    if (Number.isNaN(ms) || ms <= 0) return false;
+    return ms >= cutoffMs;
+  });
+}
+
 export function mergeAndDeduplicateStories(
   existingStories: Story[],
   rawItems: RawFeedItem[],
   globalSignals?: CategorySignals,
 ): Story[] {
-  const cutoffMs = Date.now() - RETENTION_WINDOW_MS;
+  const nowMs = Date.now();
+  const cutoffMs = nowMs - RETENTION_WINDOW_MS;
   const seenUrls = new Set<string>();
   const seenTokensByCat: Record<Category, Set<string>[]> = {
     World: [],
@@ -189,6 +199,10 @@ export function mergeAndDeduplicateStories(
   const combined: Story[] = [];
 
   for (const item of rawItems) {
+    const itemMs = item.publishedMs > 0 ? item.publishedMs : Date.parse(item.publishedAt);
+    // Drop incoming RSS items older than 1 week so expired news never re-enters.
+    if (Number.isNaN(itemMs) || itemMs < cutoffMs) continue;
+
     const canonUrl = canonicalizeUrl(item.url);
     const prior = existingByUrl.get(canonUrl);
     if (prior) {
@@ -210,8 +224,9 @@ export function mergeAndDeduplicateStories(
   }
 
   for (const st of existingStories) {
-    const ms = Date.parse(st.publishedAt) || 0;
-    if (ms >= cutoffMs || ms === 0) {
+    const ms = Date.parse(st.publishedAt);
+    // Strictly keep only existing stories within the 1-week window; erase older or dateless ones.
+    if (!Number.isNaN(ms) && ms >= cutoffMs) {
       combined.push(st);
     }
   }

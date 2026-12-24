@@ -484,6 +484,7 @@ function NewsroomApp() {
   const signalsRef = useRef<Record<string, SignalRecord>>(signals);
   const readsRef = useRef<Record<string, ReadSignalRecord>>(reads);
   const keywordsRef = useRef<string[]>(keywords);
+  const updatedAtRef = useRef<string>(updatedAt);
   const storiesFingerprintRef = useRef<string>('');
   const listenQueueRef = useRef<Story[]>([]);
 
@@ -493,6 +494,7 @@ function NewsroomApp() {
   signalsRef.current = signals;
   readsRef.current = reads;
   keywordsRef.current = keywords;
+  updatedAtRef.current = updatedAt;
 
   const copy = LABELS[lang];
   const savedIds = useMemo(() => new Set(savedStories.map((s) => s.id)), [savedStories]);
@@ -946,11 +948,17 @@ function NewsroomApp() {
       setError(false);
       setLoading(false);
 
-      if (data.refreshing && pollAttemptsRef.current < 8) {
+      if (pollTimerRef.current !== null) {
+        window.clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+
+      if (data.refreshing && pollAttemptsRef.current < 24) {
         pollAttemptsRef.current += 1;
         pollTimerRef.current = window.setTimeout(() => {
+          pollTimerRef.current = null;
           void fetchFromServer(true);
-        }, 3000);
+        }, 2500);
       } else {
         pollAttemptsRef.current = 0;
       }
@@ -993,9 +1001,33 @@ function NewsroomApp() {
 
   useEffect(() => {
     void fetchFromServer(false);
+
+    const ONE_HOUR_MS = 60 * 60 * 1000;
+    const maybeRefreshIfStale = () => {
+      if (pollTimerRef.current !== null) return;
+      const ts = updatedAtRef.current ? Date.parse(updatedAtRef.current) : 0;
+      if (!ts || Number.isNaN(ts) || Date.now() - ts >= ONE_HOUR_MS) {
+        void fetchFromServer(true);
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        maybeRefreshIfStale();
+      }
+    };
+
+    window.addEventListener('focus', maybeRefreshIfStale);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    const intervalId = window.setInterval(maybeRefreshIfStale, 5 * 60 * 1000);
+
     return () => {
+      window.removeEventListener('focus', maybeRefreshIfStale);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.clearInterval(intervalId);
       if (pollTimerRef.current !== null) {
         window.clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
       }
     };
   }, []);
@@ -1056,7 +1088,7 @@ function NewsroomApp() {
   // Recompute full display order ONLY on initial load, tab change, search change, keyword change, or new feed edition.
   // Never re-sort already-visible stories in place when voting or saving!
   const followedKeywordsKey = keywords.map((k) => k.toLowerCase()).join('|');
-  const editionKey = `${tab}|${activityFilter}|${query.trim().toLowerCase()}|${followedKeywordsKey}|${stories.length}|${stories[0]?.id ?? ''}`;
+  const editionKey = `${tab}|${activityFilter}|${query.trim().toLowerCase()}|${followedKeywordsKey}|${updatedAt}|${stories.length}|${stories[0]?.id ?? ''}`;
   useEffect(() => {
     if (tab === 'Saved') {
       if (activityFilter === 'keywords') {

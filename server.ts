@@ -24,6 +24,7 @@ import {
 import {
   enrichBatchWithGemini,
   mergeAndDeduplicateStories,
+  pruneExpiredStories,
   translateParagraphsToHindi,
   translateStoriesToHindi,
 } from './server/summarize.ts';
@@ -35,7 +36,8 @@ const MAX_ARTICLE_HI_CACHE = 80;
 
 const PORT = Number.parseInt(process.env.PORT ?? '3000', 10) || 3000;
 const ONE_HOUR_MS = 60 * 60 * 1000;
-const FALLBACK_RETRY_MS = 5 * 60 * 1000;
+const CLOCK_SKEW_BUFFER_MS = 5 * 1000;
+const FALLBACK_RETRY_MS = 2 * 60 * 1000;
 const READ_CACHE_MS = 15 * 1000;
 const MAX_TRANSLATE_IDS = 45;
 const MAX_TRANSLATION_CACHE = 2000;
@@ -105,9 +107,12 @@ async function getSavedEdition(): Promise<Edition | null> {
     const remote = await loadEditionFromFirestore();
     lastFirestoreReadMs = now;
     if (remote) {
+      const freshStories = pruneExpiredStories(applyCachedTranslations(remote.stories));
       memoryEdition = {
         ...remote,
-        stories: applyCachedTranslations(remote.stories),
+        stories: freshStories,
+        totalCount: freshStories.length,
+        categoryCounts: computeCategoryCounts(freshStories),
       };
     }
     return memoryEdition;
@@ -164,11 +169,16 @@ async function runRefresh(existing: Edition | null): Promise<Edition | null> {
     };
 
     memoryEdition = nextEdition;
-    lastFirestoreReadMs = updatedAtMs;
-    lastFailedRefreshMs = savedOk && isAiGenerated ? 0 : updatedAtMs;
+    if (savedOk) {
+      lastFirestoreReadMs = updatedAtMs;
+      lastFailedRefreshMs = 0;
+    } else {
+      // Retry persisting to Firestore after a short backoff if write failed.
+      lastFailedRefreshMs = updatedAtMs;
+    }
 
     console.log(
-      `[server] Refresh complete: ${succeededFeeds} feeds, ${items.length} fetched, ${totalCount} stored, ai=${isAiGenerated}, saved=${savedOk}`,
+      `[server] Refresh complete: ${succeededFeeds} feeds, ${items.length} fetched, ${totalCount} stored (max 7d), ai=${isAiGenerated}, saved=${savedOk}`,
     );
     return nextEdition;
   } catch (error) {
@@ -192,13 +202,14 @@ function toResponse(
   refreshing: boolean,
   globalSignals: CategorySignals,
 ): NewsApiResponse {
+  const activeStories = pruneExpiredStories(applyCachedTranslations(edition.stories));
   return {
-    stories: applyCachedTranslations(edition.stories),
+    stories: activeStories,
     updatedAt: edition.updatedAt,
     refreshing,
     isAiGenerated: edition.isAiGenerated,
-    totalCount: edition.totalCount,
-    categoryCounts: edition.categoryCounts,
+    totalCount: activeStories.length,
+    categoryCounts: computeCategoryCounts(activeStories),
     globalSignals,
   };
 }
@@ -223,9 +234,9 @@ async function startServer() {
       return;
     }
 
-    const isStale =
-      now - saved.updatedAtMs > ONE_HOUR_MS ||
-      (!saved.isAiGenerated && now - saved.updatedAtMs > 65 * 1000);
+    // Pull fresh news strictly whenever the stored edition is more than 1 hour old
+    // (+ 5s clock-skew buffer matching Firestore rules), regardless of Gemini quota state.
+    const isStale = now - saved.updatedAtMs >= ONE_HOUR_MS + CLOCK_SKEW_BUFFER_MS;
     const inBackoff = lastFailedRefreshMs > 0 && now - lastFailedRefreshMs < FALLBACK_RETRY_MS;
 
     if (inFlightRefresh) {

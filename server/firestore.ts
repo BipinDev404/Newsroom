@@ -244,6 +244,29 @@ export async function saveEditionToFirestore(input: {
     }
   });
 
+  const MAX_SHARD_BYTES = 850 * 1024;
+  const encodedByCategory: Record<Category, FirestoreValue[]> = {
+    World: [],
+    India: [],
+    Tech: [],
+    Business: [],
+    Science: [],
+    Sports: [],
+    Entertainment: [],
+    Health: [],
+  };
+
+  for (const cat of CATEGORIES) {
+    const sorted = sortStoriesForDisplay(byCategory[cat]);
+    const trimmed = sorted.slice(0, MAX_STORIES_PER_CATEGORY);
+    let encoded = trimmed.map(encodeStory);
+    while (encoded.length > 1 && Buffer.byteLength(JSON.stringify(encoded), 'utf8') > MAX_SHARD_BYTES) {
+      encoded = encoded.slice(0, encoded.length - 1);
+    }
+    byCategory[cat] = trimmed.slice(0, encoded.length);
+    encodedByCategory[cat] = encoded;
+  }
+
   const categoryCounts: CategoryCounts = {
     World: byCategory.World.length,
     India: byCategory.India.length,
@@ -290,7 +313,7 @@ export async function saveEditionToFirestore(input: {
           category: { stringValue: cat },
           stories: {
             arrayValue: {
-              values: byCategory[cat].map(encodeStory),
+              values: encodedByCategory[cat],
             },
           },
           isAiGenerated: { booleanValue: Boolean(input.isAiGenerated) },
