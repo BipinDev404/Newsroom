@@ -34,7 +34,7 @@ import {
 import { assertSafePublicUrl, fetchArticleDetails, fetchArticleLeadImage } from './server/article.ts';
 import { loadJsonCache, saveJsonCache } from './server/cache.ts';
 import { createRateLimiter } from './server/rateLimit.ts';
-import { resolveVoice, synthesizeStoryAudio } from './server/tts.ts';
+import { synthesizeSpeechAudio } from './server/tts.ts';
 
 const MAX_ARTICLE_HI_CACHE = 80;
 const articleHiCache = new Map<string, string[]>(
@@ -549,7 +549,7 @@ export function createApiApp(): express.Express {
 
   const signalLimiter = createRateLimiter({ windowMs: 60_000, max: 60, name: 'signal' });
   const translateLimiter = createRateLimiter({ windowMs: 60_000, max: 30, name: 'translate' });
-  const ttsLimiter = createRateLimiter({ windowMs: 60_000, max: 25, name: 'tts' });
+  const ttsLimiter = createRateLimiter({ windowMs: 60_000, max: 18, name: 'tts' });
   const articleLimiter = createRateLimiter({ windowMs: 60_000, max: 40, name: 'article' });
   const imagesLimiter = createRateLimiter({ windowMs: 60_000, max: 50, name: 'images' });
   const imageProxyLimiter = createRateLimiter({ windowMs: 60_000, max: 180, name: 'image-proxy' });
@@ -756,63 +756,40 @@ export function createApiApp(): express.Express {
   });
 
   app.post('/api/tts', ttsLimiter, async (req, res) => {
-    const body = req.body as { id?: unknown; lang?: unknown; voice?: unknown } | undefined;
-    const id = typeof body?.id === 'string' && VALID_STORY_ID.test(body.id) ? body.id : '';
+    const body = req.body as { text?: unknown; lang?: unknown } | undefined;
+    const rawText = typeof body?.text === 'string' ? body.text : '';
     const lang: Language = body?.lang === 'hi' ? 'hi' : 'en';
-    const voice = resolveVoice(body?.voice, lang);
 
-    if (!id) {
-      res.status(400).json({ error: 'Invalid story id.' });
+    if (!rawText.trim()) {
+      res.status(400).json({
+        error: lang === 'hi' ? 'पढ़ने के लिए कोई वाक्य नहीं मिला।' : 'Please provide text to read.',
+      });
       return;
     }
 
-    const edition = await getSavedEdition();
-    const story = edition?.stories.find((s) => s.id === id);
-    if (!story) {
-      res.status(404).json({ error: 'Story not found.' });
+    if (rawText.trim().length > 1200) {
+      res.status(400).json({
+        error:
+          lang === 'hi'
+            ? 'यह वाक्य बहुत लंबा है। कृपया छोटा वाक्य सुनें।'
+            : 'Text is too long for a single audio clip.',
+      });
       return;
     }
 
-    let headline = story.headline;
-    let summary = story.summaryEn;
-
-    if (lang === 'hi') {
-      let hiHeadline = story.headlineHi && hasDevanagari(story.headlineHi) ? story.headlineHi : '';
-      let hiSummary = story.summaryHi && hasDevanagari(story.summaryHi) ? story.summaryHi : '';
-      if (!hiHeadline || (story.summaryEn.trim() && !hiSummary)) {
-        const cached = translationCache.get(story.id);
-        if (cached && hasDevanagari(cached.headlineHi)) {
-          hiHeadline = hiHeadline || cached.headlineHi;
-          hiSummary = hiSummary || (hasDevanagari(cached.summaryHi) ? cached.summaryHi : '');
-        }
-        if (!hiHeadline || (story.summaryEn.trim() && !hiSummary)) {
-          const translated = await translateStoriesToHindi([story]);
-          const item = translated[story.id];
-          if (item && hasDevanagari(item.headlineHi)) {
-            storeTranslation(story.id, item);
-            hiHeadline = hiHeadline || item.headlineHi;
-            hiSummary = hiSummary || item.summaryHi;
-          }
-        }
-      }
-      headline = hiHeadline || story.headline;
-      summary = hiSummary || story.summaryEn;
-    }
-
-    const synthesized = await synthesizeStoryAudio({
-      storyId: story.id,
-      headline,
-      summary,
+    const synthesized = await synthesizeSpeechAudio({
+      text: rawText,
       lang,
-      voice,
     });
 
     if (!synthesized.ok) {
-      if (synthesized.rateLimited) {
-        res.status(429).json({ error: 'Audio rate limit reached.' });
-      } else {
-        res.status(503).json({ error: 'Audio unavailable.' });
-      }
+      const status =
+        synthesized.code === 'invalid'
+          ? 400
+          : synthesized.code === 'rate_limited'
+            ? 429
+            : 503;
+      res.status(status).json({ error: synthesized.message, code: synthesized.code });
       return;
     }
 
@@ -821,8 +798,8 @@ export function createApiApp(): express.Express {
       audioBase64: synthesized.audioBase64,
       mimeType: synthesized.mimeType,
       voice: synthesized.voice,
-      headline,
-      summary,
+      lang: synthesized.lang,
+      cached: synthesized.cached,
     });
   });
 

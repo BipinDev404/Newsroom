@@ -4,7 +4,7 @@ import path from 'node:path';
 
 const CACHE_ROOT = path.resolve(process.env.VERCEL ? '/tmp' : process.cwd(), '.cache');
 const TTS_DIR = path.resolve(CACHE_ROOT, 'tts');
-const MAX_TTS_FILES = 40;
+const MAX_TTS_FILES = 120;
 
 function ensureDir(dir: string) {
   try {

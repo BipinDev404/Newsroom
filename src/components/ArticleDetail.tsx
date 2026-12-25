@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   Bookmark,
@@ -9,9 +9,17 @@ import {
   ThumbsDown,
   ThumbsUp,
 } from 'lucide-react';
+import {
+  detectSpeechLang,
+  DEVANAGARI_RE,
+  normalizeSpeechText,
+  splitIntoSentences,
+  type SpeechItem,
+} from '../lib/sentences';
 import type { Category, Language, Story } from '../types';
 import { NewsImage } from './NewsImage';
 import { ShareModal } from './ShareModal';
+import { SentenceListenButton, useSpeech } from './SpeechPlayer';
 
 interface ArticleDetailProps {
   story: Story;
@@ -44,7 +52,7 @@ const COPY = {
     save: 'Save',
     saved: 'Saved',
     share: 'Share',
-    playStory: 'Play audio',
+    playStory: 'Play all',
     stopAudio: 'Stop audio',
     translateToHi: 'Translate to Hindi',
     showEn: 'Show English',
@@ -61,7 +69,7 @@ const COPY = {
     save: 'सहेजें',
     saved: 'सहेजा गया',
     share: 'साझा करें',
-    playStory: 'ऑडियो सुनें',
+    playStory: 'सभी सुनें',
     stopAudio: 'ऑडियो बंद करें',
     translateToHi: 'हिंदी में अनुवाद करें',
     showEn: 'अंग्रेज़ी दिखाएं',
@@ -69,8 +77,6 @@ const COPY = {
     fullUnavailable: 'पूरा लेख पढ़ने के लिए मूल वेबसाइट खोलें।',
   },
 };
-
-const DEVANAGARI_RE = /\p{Script=Devanagari}/u;
 
 function getSafeHref(url: string): string | null {
   try {
@@ -120,11 +126,11 @@ export function ArticleDetail({
   onDislike,
   onToggleSave,
   onTranslateCard,
-  onPlayCard,
   onOpenOriginal,
   onImageFound,
   categoryLabels,
 }: ArticleDetailProps) {
+  const speech = useSpeech();
   const copy = COPY[uiLang];
   const isHindiView = displayLang === 'hi';
   const safeUrl = getSafeHref(story.url);
@@ -230,6 +236,73 @@ export function ArticleDetail({
   const hasFullBody = extracted && activeParagraphs.length >= 2;
   const isBusyTranslate = isTranslatingCard || (loadingBody && isHindiView && !paragraphsByLang.hi);
 
+  const visibleBodyParagraphs = useMemo(() => {
+    if (hasFullBody) return activeParagraphs;
+    const summaryNorm = summary.trim().toLowerCase();
+    return activeParagraphs.filter((para) => para.trim().toLowerCase() !== summaryNorm);
+  }, [activeParagraphs, hasFullBody, summary]);
+
+  const headlineItem = useMemo<SpeechItem | null>(() => {
+    const clean = normalizeSpeechText(headline);
+    if (!clean) return null;
+    return {
+      id: `detail:${story.id}:h`,
+      text: clean,
+      lang: detectSpeechLang(clean, displayLang),
+      storyId: story.id,
+      headline: clean,
+    };
+  }, [headline, story.id, displayLang]);
+
+  const summaryItems = useMemo<SpeechItem[]>(() => {
+    const cleanSummary = normalizeSpeechText(summary);
+    if (!cleanSummary || cleanSummary.toLowerCase() === normalizeSpeechText(headline).toLowerCase()) {
+      return [];
+    }
+    return splitIntoSentences(cleanSummary).map((sentence, idx) => ({
+      id: `detail:${story.id}:s:${idx}`,
+      text: sentence,
+      lang: detectSpeechLang(sentence, displayLang),
+      storyId: story.id,
+      headline: headline || sentence,
+    }));
+  }, [summary, headline, story.id, displayLang]);
+
+  const bodyParagraphSentences = useMemo<SpeechItem[][]>(() => {
+    return visibleBodyParagraphs.map((para, pIdx) =>
+      splitIntoSentences(para).map((sentence, sIdx) => ({
+        id: `detail:${story.id}:p:${pIdx}:${sIdx}`,
+        text: sentence,
+        lang: detectSpeechLang(sentence, displayLang),
+        storyId: story.id,
+        headline: headline || sentence,
+      })),
+    );
+  }, [visibleBodyParagraphs, story.id, displayLang, headline]);
+
+  const allArticleSpeechItems = useMemo<SpeechItem[]>(() => {
+    const out: SpeechItem[] = [];
+    if (headlineItem) out.push(headlineItem);
+    out.push(...summaryItems);
+    for (const paraItems of bodyParagraphSentences) {
+      out.push(...paraItems);
+    }
+    return out;
+  }, [headlineItem, summaryItems, bodyParagraphSentences]);
+
+  const isArticlePlayingAll =
+    isAudioActive || (speech.activeStoryId === story.id && (speech.isPlaying || speech.isLoading));
+
+  const handlePlayAllClick = () => {
+    if (speech.activeStoryId === story.id && (speech.isPlaying || speech.isLoading)) {
+      speech.stop();
+      return;
+    }
+    if (allArticleSpeechItems.length > 0) {
+      speech.playQueue(allArticleSpeechItems, 0);
+    }
+  };
+
   return (
     <article className="py-6 sm:py-8">
       <div className="mb-6 flex items-center justify-between gap-4 border-b border-neutral-200 pb-4 dark:border-neutral-800">
@@ -285,13 +358,40 @@ export function ArticleDetail({
         )}
       </div>
 
-      <h2 className="mt-3 text-3xl font-bold leading-tight tracking-tight text-neutral-950 dark:text-neutral-50 sm:text-4xl [text-wrap:balance]">
-        {headline}
+      <h2
+        data-speech-id={headlineItem?.id}
+        className={`mt-3 text-3xl font-bold leading-tight tracking-tight text-neutral-950 dark:text-neutral-50 sm:text-4xl [text-wrap:balance] ${
+          headlineItem && speech.activeSentenceId === headlineItem.id
+            ? 'bg-blue-50/90 dark:bg-blue-950/40'
+            : ''
+        }`}
+      >
+        <span>{headline}</span>
+        {headlineItem && (
+          <SentenceListenButton item={headlineItem} uiLang={uiLang} className="ml-2" />
+        )}
       </h2>
 
       {summary && (
         <p className="mt-4 max-w-3xl text-lg leading-relaxed text-neutral-700 dark:text-neutral-300">
-          {summary}
+          {summaryItems.length > 0
+            ? summaryItems.map((item, idx) => {
+                const isActive = speech.activeSentenceId === item.id;
+                return (
+                  <span
+                    key={item.id}
+                    data-speech-id={item.id}
+                    className={
+                      isActive ? 'bg-blue-50/90 text-neutral-950 dark:bg-blue-950/40 dark:text-neutral-50' : undefined
+                    }
+                  >
+                    {idx > 0 ? ' ' : ''}
+                    {item.text}
+                    <SentenceListenButton item={item} uiLang={uiLang} className="ml-1" />
+                  </span>
+                );
+              })
+            : summary}
         </p>
       )}
 
@@ -299,18 +399,18 @@ export function ArticleDetail({
       <div className="mt-6 flex flex-wrap items-center gap-x-5 gap-y-3 border-y border-neutral-200 py-3.5 text-xs dark:border-neutral-800">
         <button
           type="button"
-          onClick={() => onPlayCard(story)}
-          aria-pressed={isAudioActive}
-          aria-label={isAudioActive ? copy.stopAudio : copy.playStory}
-          title={isAudioActive ? copy.stopAudio : copy.playStory}
+          onClick={handlePlayAllClick}
+          aria-pressed={isArticlePlayingAll}
+          aria-label={isArticlePlayingAll ? copy.stopAudio : copy.playStory}
+          title={isArticlePlayingAll ? copy.stopAudio : copy.playStory}
           className={
-            isAudioActive
+            isArticlePlayingAll
               ? 'flex items-center gap-1.5 py-1 font-semibold text-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-blue-400 dark:focus-visible:outline-blue-400'
               : 'flex items-center gap-1.5 py-1 text-neutral-600 hover:text-neutral-950 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 dark:text-neutral-400 dark:hover:text-neutral-50 dark:focus-visible:outline-blue-400'
           }
         >
-          <Headphones size={17} strokeWidth={isAudioActive ? 2 : 1.75} />
-          <span className="hidden sm:inline">{isAudioActive ? copy.stopAudio : copy.playStory}</span>
+          <Headphones size={17} strokeWidth={isArticlePlayingAll ? 2 : 1.75} />
+          <span>{isArticlePlayingAll ? copy.stopAudio : copy.playStory}</span>
         </button>
 
         <button
@@ -413,14 +513,48 @@ export function ArticleDetail({
             <DetailSpinner size="md" label={copy.loading} />
           </div>
         ) : hasFullBody ? (
-          activeParagraphs.map((para, idx) => <p key={idx}>{para}</p>)
+          bodyParagraphSentences.map((paraItems, pIdx) => (
+            <p key={pIdx}>
+              {paraItems.map((item, sIdx) => {
+                const isActive = speech.activeSentenceId === item.id;
+                return (
+                  <span
+                    key={item.id}
+                    data-speech-id={item.id}
+                    className={
+                      isActive ? 'bg-blue-50/90 text-neutral-950 dark:bg-blue-950/40 dark:text-neutral-50' : undefined
+                    }
+                  >
+                    {sIdx > 0 ? ' ' : ''}
+                    {item.text}
+                    <SentenceListenButton item={item} uiLang={uiLang} className="ml-1" />
+                  </span>
+                );
+              })}
+            </p>
+          ))
         ) : (
           <>
-            {activeParagraphs
-              .filter((para) => para.trim().toLowerCase() !== summary.trim().toLowerCase())
-              .map((para, idx) => (
-                <p key={idx}>{para}</p>
-              ))}
+            {bodyParagraphSentences.map((paraItems, pIdx) => (
+              <p key={pIdx}>
+                {paraItems.map((item, sIdx) => {
+                  const isActive = speech.activeSentenceId === item.id;
+                  return (
+                    <span
+                      key={item.id}
+                      data-speech-id={item.id}
+                      className={
+                        isActive ? 'bg-blue-50/90 text-neutral-950 dark:bg-blue-950/40 dark:text-neutral-50' : undefined
+                      }
+                    >
+                      {sIdx > 0 ? ' ' : ''}
+                      {item.text}
+                      <SentenceListenButton item={item} uiLang={uiLang} className="ml-1" />
+                    </span>
+                  );
+                })}
+              </p>
+            ))}
             <p className="text-sm text-neutral-500 dark:text-neutral-400">
               {copy.fullUnavailable}
             </p>

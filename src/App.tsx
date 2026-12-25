@@ -15,7 +15,16 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { NewsImage } from './components/NewsImage';
 import { OfflineBanner, PWAInstallButton } from './components/PWAControls';
 import { ReadingStatsCard } from './components/ReadingStatsCard';
+import { SentenceListenButton, SpeechProvider, useSpeech } from './components/SpeechPlayer';
 import { clusterStories } from './lib/cluster';
+import {
+  buildStorySpeechItems,
+  detectSpeechLang,
+  DEVANAGARI_RE,
+  normalizeSpeechText,
+  splitIntoSentences,
+  type SpeechItem,
+} from './lib/sentences';
 import {
   buildPreferenceProfile,
   computeReadingStats,
@@ -61,7 +70,6 @@ type ExtendedTab = TabFilter | 'Saved';
 
 const TABS: ExtendedTab[] = ['All', ...CATEGORIES, 'Saved'];
 const PAGE_SIZE = 35;
-const DEVANAGARI_RE = /\p{Script=Devanagari}/u;
 
 const EMPTY_SIGNALS: CategorySignals = {
   World: 0,
@@ -120,7 +128,7 @@ const LABELS = {
     switchLang: 'Switch to Hindi',
     translateStory: 'Translate to Hindi',
     showEnglish: 'Show English',
-    playStory: 'Play audio',
+    playStory: 'Play all',
     stopAudio: 'Stop audio',
     aiNote: 'Summaries are written by AI.',
     tabs: {
@@ -191,7 +199,7 @@ const LABELS = {
     switchLang: 'अंग्रेज़ी में बदलें',
     translateStory: 'हिंदी में अनुवाद करें',
     showEnglish: 'अंग्रेज़ी दिखाएं',
-    playStory: 'ऑडियो सुनें',
+    playStory: 'सभी सुनें',
     stopAudio: 'ऑडियो बंद करें',
     aiNote: 'सारांश AI द्वारा लिखे गए हैं।',
     tabs: {
@@ -321,6 +329,7 @@ function StoryBlock({
   onPlayCard: (story: Story) => void;
 }) {
   const [expandedRelated, setExpandedRelated] = useState(false);
+  const speech = useSpeech();
   const copy = LABELS[uiLang];
   const headline = getHeadline(story, displayLang);
   const summary = getSummary(story, displayLang);
@@ -328,6 +337,32 @@ function StoryBlock({
   const timeText = formatRelativeTime(story.publishedAt, uiLang);
   const isHindiView = displayLang === 'hi';
   const related = relatedStories ?? [];
+
+  const headlineItem = useMemo<SpeechItem | null>(() => {
+    const clean = normalizeSpeechText(headline);
+    if (!clean) return null;
+    return {
+      id: `${story.id}:h`,
+      text: clean,
+      lang: detectSpeechLang(clean, displayLang),
+      storyId: story.id,
+      headline: clean,
+    };
+  }, [story.id, headline, displayLang]);
+
+  const summaryItems = useMemo<SpeechItem[]>(() => {
+    const cleanSummary = normalizeSpeechText(summary);
+    if (!cleanSummary || cleanSummary.toLowerCase() === normalizeSpeechText(headline).toLowerCase()) {
+      return [];
+    }
+    return splitIntoSentences(cleanSummary).map((sentence, idx) => ({
+      id: `${story.id}:s:${idx}`,
+      text: sentence,
+      lang: detectSpeechLang(sentence, displayLang),
+      storyId: story.id,
+      headline: headline || sentence,
+    }));
+  }, [story.id, summary, headline, displayLang]);
 
   return (
     <article
@@ -347,11 +382,16 @@ function StoryBlock({
       />
 
       <h2
-        className={
+        data-speech-id={headlineItem?.id}
+        className={`${
           isRead
             ? 'text-2xl font-bold leading-snug tracking-tight text-neutral-500 dark:text-neutral-400 sm:text-3xl [text-wrap:balance]'
             : 'text-2xl font-bold leading-snug tracking-tight text-neutral-950 dark:text-neutral-50 sm:text-3xl [text-wrap:balance]'
-        }
+        } ${
+          headlineItem && speech.activeSentenceId === headlineItem.id
+            ? 'bg-blue-50/90 text-neutral-950 dark:bg-blue-950/40 dark:text-neutral-50'
+            : ''
+        }`}
       >
         <button
           type="button"
@@ -360,11 +400,31 @@ function StoryBlock({
         >
           {headline}
         </button>
+        {headlineItem && (
+          <SentenceListenButton item={headlineItem} uiLang={uiLang} className="ml-2" />
+        )}
       </h2>
 
       {summary && (
         <p className="mt-3 max-w-3xl text-base leading-relaxed text-neutral-700 dark:text-neutral-300">
-          {summary}
+          {summaryItems.length > 0
+            ? summaryItems.map((item, idx) => {
+                const isActive = speech.activeSentenceId === item.id;
+                return (
+                  <span
+                    key={item.id}
+                    data-speech-id={item.id}
+                    className={
+                      isActive ? 'bg-blue-50/90 text-neutral-950 dark:bg-blue-950/40 dark:text-neutral-50' : undefined
+                    }
+                  >
+                    {idx > 0 ? ' ' : ''}
+                    {item.text}
+                    <SentenceListenButton item={item} uiLang={uiLang} className="ml-1" />
+                  </span>
+                );
+              })
+            : summary}
         </p>
       )}
 
@@ -529,7 +589,14 @@ function StoryBlock({
   );
 }
 
-function NewsroomApp() {
+function NewsroomApp({
+  lang,
+  setLang,
+}: {
+  lang: Language;
+  setLang: (next: Language) => void;
+}) {
+  const speech = useSpeech();
   const [stories, setStories] = useState<Story[]>([]);
   const [globalSignals, setGlobalSignals] = useState<CategorySignals>(EMPTY_SIGNALS);
   const [updatedAt, setUpdatedAt] = useState<string>('');
@@ -548,13 +615,6 @@ function NewsroomApp() {
   const [headerVisible, setHeaderVisible] = useState(true);
   const [cardLangOverrides, setCardLangOverrides] = useState<Record<string, Language>>({});
   const [translatingIds, setTranslatingIds] = useState<Set<string>>(() => new Set());
-  const [lang, setLang] = useState<Language>(() => {
-    try {
-      return window.localStorage.getItem('newsroom-lang') === 'hi' ? 'hi' : 'en';
-    } catch {
-      return 'en';
-    }
-  });
   const [query, setQuery] = useState('');
 
   const [votes, setVotes] = useState<VotesMap>(() => loadVotes());
@@ -743,18 +803,26 @@ function NewsroomApp() {
   };
 
   const handlePlayCard = (story: Story) => {
-    if (listenOpen && activeAudioStoryId === story.id) {
-      setListenOpen(false);
-      setListenCategory(null);
-      setListenStartId(null);
+    if (speech.activeStoryId === story.id && (speech.isPlaying || speech.isLoading)) {
+      speech.stop();
       setActiveAudioStoryId(null);
       return;
     }
+    const displayLang = cardLangOverrides[story.id] ?? lang;
+    const storyItems = buildStorySpeechItems(
+      {
+        id: story.id,
+        headline: getHeadline(story, displayLang),
+        summary: getSummary(story, displayLang),
+      },
+      displayLang,
+    );
+    if (storyItems.length === 0) return;
     setListenOpen(true);
     setListenCategory(tab);
     setListenStartId(story.id);
-    setPlayToken((prev) => prev + 1);
     setHeaderVisible(true);
+    speech.playQueue(storyItems, 0);
   };
 
   const recordSignal = (story: Story, weight: number | null) => {
@@ -943,6 +1011,7 @@ function NewsroomApp() {
     setListenCategory('All');
     setListenStartId(topStories[0].id);
     setListenOpen(true);
+    setPlayToken((prev) => prev + 1);
     setHeaderVisible(true);
     announce(copy.digest);
     handleCloseDigest();
@@ -1188,12 +1257,13 @@ function NewsroomApp() {
   const toggleListen = () => {
     setListenOpen((prev) => {
       if (prev) {
+        speech.stop();
         setListenCategory(null);
         setListenStartId(null);
         setActiveAudioStoryId(null);
         return false;
       }
-      // Always ask which category first when opening Listen from header.
+      // Always ask which category first when opening Listen from header (do not auto-generate audio).
       setListenCategory(null);
       setListenStartId(null);
       setHeaderVisible(true);
@@ -2151,12 +2221,14 @@ function NewsroomApp() {
             onSelectCategory={(cat) => {
               setListenStartId(null);
               setListenCategory(cat);
+              setPlayToken((prev) => prev + 1);
             }}
             onChangeCategory={() => {
               setListenStartId(null);
               setListenCategory(null);
             }}
             onClose={() => {
+              speech.stop();
               setListenOpen(false);
               setListenCategory(null);
               setListenStartId(null);
@@ -2495,9 +2567,19 @@ function NewsroomApp() {
 }
 
 export default function App() {
+  const [lang, setLang] = useState<Language>(() => {
+    try {
+      return window.localStorage.getItem('newsroom-lang') === 'hi' ? 'hi' : 'en';
+    } catch {
+      return 'en';
+    }
+  });
+
   return (
     <ErrorBoundary>
-      <NewsroomApp />
+      <SpeechProvider lang={lang}>
+        <NewsroomApp lang={lang} setLang={setLang} />
+      </SpeechProvider>
     </ErrorBoundary>
   );
 }

@@ -13,27 +13,49 @@ const audioAi = new GoogleGenAI({
   },
 });
 
-export const ALLOWED_VOICES = ['Zephyr', 'Kore', 'Puck', 'Charon', 'Fenrir'] as const;
-export type TtsVoice = (typeof ALLOWED_VOICES)[number];
+export const TTS_MODEL = 'gemini-3.8-flash-tts' as const;
+export const TTS_VOICE = 'Kore' as const;
 
-export const DEFAULT_VOICE_BY_LANG: Record<Language, TtsVoice> = {
-  en: 'Zephyr',
-  hi: 'Kore',
-};
+const DEVANAGARI_RE = /\p{Script=Devanagari}/u;
+const MAX_TEXT_LENGTH = 1200;
+const MAX_AUDIO_CACHE = 160;
+const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 60 * 1000;
+const MAX_COOLDOWN_MS = 10 * 60 * 1000;
 
-const VOICE_SET = new Set<string>(ALLOWED_VOICES);
-const TTS_MODELS = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'] as const;
-const MAX_AUDIO_CACHE = 80;
-const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 10 * 60 * 1000;
-const MAX_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const ENGLISH_STYLE_PROMPT =
+  'Read aloud exactly as written without translating or rewriting. Loud, clear, confident, and warm Indian English news anchor with crisp diction and natural broadcast pacing.';
+
+const HINDI_STYLE_PROMPT =
+  'Read aloud exactly as written without translating or rewriting. Loud, clear, confident, and natural Hindi news anchor with crisp pronunciation and smooth broadcast pacing.';
 
 const audioCache = new Map<string, string>();
 const inFlightTts = new Map<string, Promise<TtsResult>>();
-const modelCooldownUntil = new Map<string, number>();
+let rateLimitCooldownUntil = 0;
+
+export type TtsFailureCode = 'invalid' | 'missing_key' | 'rate_limited' | 'auth' | 'unavailable';
 
 export type TtsResult =
-  | { ok: true; audioBase64: string; mimeType: 'audio/wav' | 'audio/mpeg'; voice: TtsVoice }
-  | { ok: false; rateLimited: boolean };
+  | {
+      ok: true;
+      audioBase64: string;
+      mimeType: 'audio/wav';
+      voice: typeof TTS_VOICE;
+      lang: Language;
+      cached: boolean;
+    }
+  | {
+      ok: false;
+      code: TtsFailureCode;
+      message: string;
+    };
+
+function normalizeText(raw: string): string {
+  return raw.replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+export function detectLanguage(text: string, fallback: Language): Language {
+  return DEVANAGARI_RE.test(text) ? 'hi' : fallback;
+}
 
 function parseRetryDelayMs(message: string): number {
   const match = message.match(/retry in\s+(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+(?:\.\d+)?)s)?/i);
@@ -50,144 +72,98 @@ function parseRetryDelayMs(message: string): number {
   return Math.min(totalMs, MAX_COOLDOWN_MS);
 }
 
-export function resolveVoice(raw: unknown, lang: Language): TtsVoice {
-  if (typeof raw === 'string' && VOICE_SET.has(raw)) {
-    return raw as TtsVoice;
-  }
-  return DEFAULT_VOICE_BY_LANG[lang];
-}
-
-function cacheAudio(key: string, base64Wav: string) {
-  if (audioCache.size >= MAX_AUDIO_CACHE) {
+function setMemoryCache(key: string, base64Wav: string): void {
+  if (audioCache.has(key)) {
+    audioCache.delete(key);
+  } else if (audioCache.size >= MAX_AUDIO_CACHE) {
     const oldest = audioCache.keys().next().value;
     if (oldest) audioCache.delete(oldest);
   }
   audioCache.set(key, base64Wav);
-  writeTtsCache(key, base64Wav);
 }
 
-function cleanForSpeech(text: string): string {
-  return text
-    .replace(/https?:\/\/\S+/gi, ' ')
-    .replace(/[\[\]{}<>*_`#|~]+/g, ' ')
-    .replace(/\s*[-–—|:]\s*(WATCH|LIVE|VIDEO|PHOTOS?|UPDATE|BREAKING)\b/gi, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function buildSpokenScript(headline: string, summary: string, lang: Language): string {
-  const cleanHeadline = cleanForSpeech(headline);
-  const cleanSummary = cleanForSpeech(summary);
-  if (!cleanSummary || cleanSummary.toLowerCase() === cleanHeadline.toLowerCase()) {
-    return cleanHeadline;
-  }
-  const endsWithPunct = /[.!?।]$/.test(cleanHeadline);
-  const separator = lang === 'hi' ? '। ' : '. ';
-  return endsWithPunct
-    ? `${cleanHeadline} ${cleanSummary}`
-    : `${cleanHeadline}${separator}${cleanSummary}`;
-}
-
-function splitForTtsChunks(text: string, maxLen = 170): string[] {
-  const cleaned = text.replace(/\s+/g, ' ').trim();
-  if (!cleaned) return [];
-  if (cleaned.length <= maxLen) return [cleaned];
-
-  const sentences = cleaned.match(/[^.!?।]+[.!?।]*/g) ?? [cleaned];
-  const chunks: string[] = [];
-  let current = '';
-
-  for (const raw of sentences) {
-    const part = raw.trim();
-    if (!part) continue;
-    const candidate = current ? `${current} ${part}` : part;
-    if (candidate.length <= maxLen) {
-      current = candidate;
-      continue;
-    }
-    if (current) {
-      chunks.push(current);
-      current = '';
-    }
-    if (part.length <= maxLen) {
-      current = part;
-    } else {
-      const words = part.split(' ');
-      for (const word of words) {
-        const next = current ? `${current} ${word}` : word;
-        if (next.length > maxLen && current) {
-          chunks.push(current);
-          current = word.slice(0, maxLen);
-        } else {
-          current = next;
-        }
-      }
+function friendlyMessage(code: TtsFailureCode, lang: Language): string {
+  if (lang === 'hi') {
+    switch (code) {
+      case 'invalid':
+        return 'पढ़ने के लिए कोई वैध वाक्य नहीं मिला।';
+      case 'missing_key':
+        return 'ऑडियो सेवा अभी कॉन्फ़िगर नहीं है। सर्वर पर GEMINI_API_KEY जोड़ें।';
+      case 'rate_limited':
+        return 'ऑडियो अनुरोध सीमा पूरी हो गई है। कृपया थोड़ी देर बाद फिर प्रयास करें।';
+      case 'auth':
+        return 'ऑडियो सेवा प्रमाणीकरण विफल रहा। सर्वर की API कुंजी जांचें।';
+      default:
+        return 'अभी ऑडियो तैयार नहीं हो सका। कृपया फिर से प्ले दबाएं।';
     }
   }
-  if (current) chunks.push(current);
-  return chunks.slice(0, 6);
-}
-
-async function synthesizeGoogleTtsMp3(script: string, lang: Language): Promise<string | null> {
-  const chunks = splitForTtsChunks(script, 170);
-  if (chunks.length === 0) return null;
-  const tl = lang === 'hi' ? 'hi' : 'en-IN';
-  const buffers: Buffer[] = [];
-
-  for (const chunk of chunks) {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 7000);
-    try {
-      const params = new URLSearchParams({
-        ie: 'UTF-8',
-        client: 'tw-ob',
-        tl,
-        q: chunk,
-      });
-      const res = await fetch(`https://translate.googleapis.com/translate_tts?${params.toString()}`, {
-        method: 'GET',
-        signal: controller.signal,
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-          Accept: 'audio/mpeg, audio/*;q=0.9, */*;q=0.8',
-        },
-      });
-      if (!res.ok) return null;
-      const arr = await res.arrayBuffer();
-      if (arr.byteLength === 0) return null;
-      buffers.push(Buffer.from(arr));
-    } catch {
-      return null;
-    } finally {
-      clearTimeout(timeout);
-    }
+  switch (code) {
+    case 'invalid':
+      return 'No readable sentence was provided.';
+    case 'missing_key':
+      return 'Audio service is not configured yet. Add GEMINI_API_KEY on the server.';
+    case 'rate_limited':
+      return 'Audio limit reached. Please wait a moment and try again.';
+    case 'auth':
+      return 'Audio authentication failed. Please check the server API key.';
+    default:
+      return 'Could not generate audio right now. Please tap play to retry.';
   }
-
-  return Buffer.concat(buffers).toString('base64');
 }
 
-export async function synthesizeStoryAudio(input: {
-  storyId: string;
-  headline: string;
-  summary: string;
+export async function synthesizeSpeechAudio(input: {
+  text: string;
   lang: Language;
-  voice?: TtsVoice;
 }): Promise<TtsResult> {
-  const voice = input.voice ?? DEFAULT_VOICE_BY_LANG[input.lang];
-  const cacheKey = `${input.storyId}:${input.lang}:${voice}`;
-  const fallbackCacheKey = `${input.storyId}:${input.lang}:gt-mp3`;
+  const cleanText = normalizeText(input.text);
+  const detectedLang = detectLanguage(cleanText, input.lang);
 
-  const cached = audioCache.get(cacheKey);
-  if (cached) return { ok: true, audioBase64: cached, mimeType: 'audio/wav', voice };
+  if (!cleanText) {
+    return {
+      ok: false,
+      code: 'invalid',
+      message: friendlyMessage('invalid', detectedLang),
+    };
+  }
+
+  if (cleanText.length > MAX_TEXT_LENGTH) {
+    return {
+      ok: false,
+      code: 'invalid',
+      message:
+        detectedLang === 'hi'
+          ? 'यह वाक्य बहुत लंबा है। कृपया छोटा वाक्य सुनें।'
+          : 'This sentence is too long to read at once.',
+    };
+  }
+
+  // Cache strictly by detected language, voice, model, and verbatim normalized text.
+  const cacheKey = `${detectedLang}:${TTS_VOICE}:${TTS_MODEL}:${cleanText}`;
+
+  const memCached = audioCache.get(cacheKey);
+  if (memCached) {
+    setMemoryCache(cacheKey, memCached);
+    return {
+      ok: true,
+      audioBase64: memCached,
+      mimeType: 'audio/wav',
+      voice: TTS_VOICE,
+      lang: detectedLang,
+      cached: true,
+    };
+  }
 
   const diskCached = readTtsCache(cacheKey);
   if (diskCached) {
-    if (audioCache.size >= MAX_AUDIO_CACHE) {
-      const oldest = audioCache.keys().next().value;
-      if (oldest) audioCache.delete(oldest);
-    }
-    audioCache.set(cacheKey, diskCached);
-    return { ok: true, audioBase64: diskCached, mimeType: 'audio/wav', voice };
+    setMemoryCache(cacheKey, diskCached);
+    return {
+      ok: true,
+      audioBase64: diskCached,
+      mimeType: 'audio/wav',
+      voice: TTS_VOICE,
+      lang: detectedLang,
+      cached: true,
+    };
   }
 
   const existing = inFlightTts.get(cacheKey);
@@ -195,89 +171,102 @@ export async function synthesizeStoryAudio(input: {
     return existing;
   }
 
-  const script = buildSpokenScript(input.headline, input.summary, input.lang).slice(0, 900);
-  if (!script) return { ok: false, rateLimited: false };
+  if (!process.env.GEMINI_API_KEY?.trim()) {
+    return {
+      ok: false,
+      code: 'missing_key',
+      message: friendlyMessage('missing_key', detectedLang),
+    };
+  }
 
-  const tryGoogleFallback = async (): Promise<TtsResult | null> => {
-    const cachedFb = audioCache.get(fallbackCacheKey) ?? readTtsCache(fallbackCacheKey);
-    if (cachedFb) {
-      return { ok: true, audioBase64: cachedFb, mimeType: 'audio/mpeg', voice };
-    }
-    const mp3Base64 = await synthesizeGoogleTtsMp3(script, input.lang);
-    if (!mp3Base64) return null;
-    cacheAudio(fallbackCacheKey, mp3Base64);
-    return { ok: true, audioBase64: mp3Base64, mimeType: 'audio/mpeg', voice };
-  };
+  if (Date.now() < rateLimitCooldownUntil) {
+    return {
+      ok: false,
+      code: 'rate_limited',
+      message: friendlyMessage('rate_limited', detectedLang),
+    };
+  }
 
-  const now = Date.now();
-  const availableModels = TTS_MODELS.filter(
-    (model) => now >= (modelCooldownUntil.get(model) ?? 0),
-  );
+  const isHindi = detectedLang === 'hi';
+  const stylePrompt = isHindi ? HINDI_STYLE_PROMPT : ENGLISH_STYLE_PROMPT;
 
   const task = (async (): Promise<TtsResult> => {
-    let sawRateLimit = availableModels.length === 0;
-
-    if (process.env.GEMINI_API_KEY?.trim() && availableModels.length > 0) {
-      const stylePrompt =
-        input.lang === 'hi'
-          ? 'Warm, natural, relaxed human speaker reading everyday Hindi clearly and smoothly. Conversational pace, soft natural pauses between sentences, gentle intonation. Simple and pleasant to listen to, never stiff or robotic.'
-          : 'Warm, natural, relaxed human speaker reading simple English news clearly and smoothly. Friendly conversational pace, soft natural pauses between sentences, gentle intonation. Easy and pleasant to listen to, never stiff or robotic.';
-
-      for (const model of availableModels) {
-        try {
-          const interaction = await audioAi.interactions.create(
+    try {
+      const interaction = await audioAi.interactions.create(
+        {
+          model: TTS_MODEL,
+          input: [
             {
-              model,
-              input: [
+              type: 'text',
+              text: cleanText,
+              annotations: [
                 {
-                  type: 'text',
-                  text: script,
-                  annotations: [
-                    {
-                      type: 'speech_metadata',
-                      style: stylePrompt,
-                    },
-                  ],
+                  type: 'speech_metadata',
+                  style: stylePrompt,
                 },
               ],
-              response_format: { type: 'audio' },
-              generation_config: {
-                speech_config: [
-                  {
-                    language: input.lang === 'hi' ? 'hi-IN' : 'en-US',
-                    voice,
-                  },
-                ],
-              },
-              store: false,
             },
-            { maxRetries: 0, timeout: 15000 },
-          );
+          ],
+          response_format: { type: 'audio' },
+          generation_config: {
+            speech_config: [
+              {
+                language: isHindi ? 'hi-IN' : 'en-IN',
+                voice: TTS_VOICE,
+              },
+            ],
+          },
+          store: false,
+        },
+        { maxRetries: 0, timeout: 20000 },
+      );
 
-          const base64Data = interaction.output_audio?.data;
-          if (base64Data) {
-            cacheAudio(cacheKey, base64Data);
-            return { ok: true, audioBase64: base64Data, mimeType: 'audio/wav', voice };
-          }
-        } catch (error) {
-          const status = (error as { status?: number })?.status;
-          const msg = error instanceof Error ? error.message : String(error);
-          const isRateLimited = status === 429 || /429|rate limit|too_many_requests/i.test(msg);
-          if (isRateLimited) {
-            sawRateLimit = true;
-            modelCooldownUntil.set(model, Date.now() + parseRetryDelayMs(msg));
-            continue;
-          }
-          console.warn(`[tts] ${model} failed:`, msg);
-        }
+      const base64Data = interaction.output_audio?.data;
+      if (!base64Data) {
+        return {
+          ok: false,
+          code: 'unavailable',
+          message: friendlyMessage('unavailable', detectedLang),
+        };
       }
+
+      setMemoryCache(cacheKey, base64Data);
+      writeTtsCache(cacheKey, base64Data);
+
+      return {
+        ok: true,
+        audioBase64: base64Data,
+        mimeType: 'audio/wav',
+        voice: TTS_VOICE,
+        lang: detectedLang,
+        cached: false,
+      };
+    } catch (error) {
+      const status = (error as { status?: number })?.status;
+      const msg = error instanceof Error ? error.message : String(error);
+      if (status === 429 || /429|rate limit|quota|too_many_requests/i.test(msg)) {
+        rateLimitCooldownUntil = Date.now() + parseRetryDelayMs(msg);
+        return {
+          ok: false,
+          code: 'rate_limited',
+          message: friendlyMessage('rate_limited', detectedLang),
+        };
+      }
+      if (status === 401 || status === 403 || /api key|unauthorized|permission/i.test(msg)) {
+        console.warn('[tts] auth error:', msg);
+        return {
+          ok: false,
+          code: 'auth',
+          message: friendlyMessage('auth', detectedLang),
+        };
+      }
+      console.warn(`[tts] ${TTS_MODEL} failed:`, msg);
+      return {
+        ok: false,
+        code: 'unavailable',
+        message: friendlyMessage('unavailable', detectedLang),
+      };
     }
-
-    // Reliable MP3 audio fallback whenever Gemini TTS is unavailable or rate-limited.
-    const fallbackResult = await tryGoogleFallback();
-    if (fallbackResult) return fallbackResult;
-
-    return { ok: false, rateLimited: sawRateLimit };
   })().finally(() => {
     inFlightTts.delete(cacheKey);
   });
